@@ -1,0 +1,683 @@
+//! Integration tests for `oms-tool-mcp-bridge` (RFC-0001 v5 §4.3, §4.4 Slot 3, §7.7).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use oms_confinement::ConfinementPolicy;
+use oms_contracts::{
+    AuthorizationDomain, BranchId, CapabilitySpec, ContentBlock, ContractSlot, HttpBrokerRequest,
+    HttpBrokerResponse, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, PublisherId,
+    RedirectPolicy, SecretHandleId, SessionId, ToolInvocation, TrustClass, TurnId,
+};
+use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
+use oms_sdk::{
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, HttpCredentialBroker, ProgressReporter, SdkError, Tool,
+    ToolExecutionContext,
+};
+use oms_tool_mcp_bridge::{
+    module_manifest_toml, scoped_tool_name, HttpBrokerEpochs, McpBridgedTool, McpClientConfig,
+    McpError, McpServerPrincipal, McpSessionRegistry, McpToolInfo, McpToolScope,
+    McpTransportClient, StdioMcpClient, StreamableHttpMcpClient, MODULE_ID,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn mock_mcp_server_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_mcp_server"))
+}
+
+struct NoopHostProxy;
+
+#[async_trait]
+impl HostCapProxy for NoopHostProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused".into()))
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused".into()))
+    }
+}
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(NoopHostProxy),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+    }
+}
+
+fn make_invocation(
+    session_id: SessionId,
+    call_id: u64,
+    tool_id: &str,
+    args: serde_json::Value,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id,
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    }
+}
+
+fn parent_caps_read_and_delegate() -> CapabilitySet {
+    let mut flags = CapFlags::empty();
+    flags.fs_read = true;
+    flags.delegate = true;
+    CapabilitySet {
+        flags,
+        resource_scope: ResourceScope::Single(42),
+        secret_scope: ResourceScope::Empty,
+    }
+}
+
+fn child_caps_read_only() -> CapabilitySet {
+    let mut flags = CapFlags::empty();
+    flags.fs_read = true;
+    CapabilitySet {
+        flags,
+        resource_scope: ResourceScope::Single(42),
+        secret_scope: ResourceScope::Empty,
+    }
+}
+
+async fn wait_until_pid_gone(pid: u32) -> bool {
+    let proc_path = format!("/proc/{pid}/status");
+    for _ in 0..80 {
+        if !Path::new(&proc_path).exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    !Path::new(&proc_path).exists()
+}
+
+// ============================================================================
+// TEST 1: Live Confined Spawn -> initialize -> tools/list -> tools/call
+// ============================================================================
+
+#[tokio::test]
+async fn test_1_live_confined_mcp_spawn_initialize_list_and_call() {
+    let session_id = SessionId::new(1);
+    let auth_domain = AuthorizationDomain::new("mcp-domain-test-1").unwrap();
+
+    let principal = Arc::new(
+        McpServerPrincipal::attenuate(
+            "mock-srv",
+            session_id,
+            auth_domain.clone(),
+            parent_caps_read_and_delegate(),
+            child_caps_read_only(),
+        )
+        .expect("attenuated read-only child must succeed"),
+    );
+
+    // Zero ambient bridge permissions: empty read_only_paths, empty read_write_paths,
+    // allow_network = false, allow_subprocess = false!
+    let policy = ConfinementPolicy::new(mock_mcp_server_bin(), auth_domain.as_str());
+    assert!(policy.read_only_paths.is_empty());
+    assert!(policy.read_write_paths.is_empty());
+    assert!(!policy.allow_network);
+    assert!(!policy.allow_subprocess);
+
+    let client = Arc::new(
+        StdioMcpClient::spawn_confined(
+            Arc::clone(&principal),
+            policy,
+            std::iter::empty::<&str>(),
+            McpClientConfig::default(),
+        )
+        .await
+        .expect("confined MCP spawn + initialize must succeed"),
+    );
+
+    assert_eq!(client.server_info().name, "oms-mock-mcp-server");
+    assert_eq!(client.server_info().version, "0.1.0");
+
+    // 1. Discover tools via `tools/list`
+    let tools = client.list_tools().await.expect("tools/list must succeed");
+    assert_eq!(tools.len(), 2);
+    let echo_info = tools.iter().find(|t| t.name == "echo").cloned().unwrap();
+    let add_info = tools.iter().find(|t| t.name == "add").cloned().unwrap();
+
+    // 2. Register into per-session McpToolScope
+    let mut scope = McpToolScope::new(session_id);
+    let descriptors = scope
+        .register_tools(Arc::clone(&principal), tools)
+        .expect("register tools in scope");
+    assert_eq!(descriptors.len(), 2);
+    assert!(scope
+        .get(session_id, "mcp__mock-srv__echo")
+        .unwrap()
+        .is_some());
+
+    // 3. Execute through `McpBridgedTool` (`oms_sdk::Tool`)
+    let echo_tool =
+        McpBridgedTool::new(client.clone(), echo_info).expect("construct bridged echo tool");
+    assert_eq!(echo_tool.descriptor().tool_id, "mcp__mock-srv__echo");
+
+    let echo_out = echo_tool
+        .execute(
+            make_invocation(
+                session_id,
+                1,
+                "mcp__mock-srv__echo",
+                serde_json::json!({ "message": "hello-confined-mcp" }),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("bridged echo call must succeed");
+    assert!(!echo_out.is_error);
+    assert_eq!(
+        echo_out.content_blocks,
+        vec![ContentBlock::Text {
+            text: "echo:hello-confined-mcp".to_owned()
+        }]
+    );
+
+    let add_tool =
+        McpBridgedTool::new(client.clone(), add_info).expect("construct bridged add tool");
+    let add_out = add_tool
+        .execute(
+            make_invocation(
+                session_id,
+                2,
+                "mcp__mock-srv__add",
+                serde_json::json!({ "a": 19, "b": 23 }),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("bridged add call must succeed");
+    assert!(!add_out.is_error);
+    assert_eq!(
+        add_out.content_blocks,
+        vec![ContentBlock::Text {
+            text: "42".to_owned()
+        }]
+    );
+
+    client.kill_child().await.expect("cleanup confined child");
+}
+
+// ============================================================================
+// TEST 2: Transitive Attenuation (Non-Amplification via oms-kernel)
+// ============================================================================
+
+#[test]
+fn test_2_transitive_attenuation_denies_authority_amplification_before_spawn() {
+    let session_id = SessionId::new(10);
+    let auth_domain = AuthorizationDomain::new("mcp-domain-test-2").unwrap();
+
+    // Parent has ONLY FsRead + Delegate on Single(42).
+    let parent = parent_caps_read_and_delegate();
+
+    // Case A: Child requests FsWrite (broader than parent!) -> AuthorityAmplification!
+    let mut requested_write = child_caps_read_only();
+    requested_write.flags.fs_write = true;
+
+    let err_write = McpServerPrincipal::attenuate(
+        "escalating-srv",
+        session_id,
+        auth_domain.clone(),
+        parent,
+        requested_write,
+    )
+    .expect_err("MCP server requesting FsWrite when parent only has FsRead MUST be denied");
+    assert!(
+        matches!(err_write, McpError::AuthorityAmplification { .. }),
+        "expected AuthorityAmplification, got {err_write:?}"
+    );
+
+    // Case B: Child requests broader ResourceScope (Any vs parent Single(42)) -> AuthorityAmplification!
+    let mut requested_any_scope = child_caps_read_only();
+    requested_any_scope.resource_scope = ResourceScope::Any;
+    let err_scope = McpServerPrincipal::attenuate(
+        "scope-escape-srv",
+        session_id,
+        auth_domain.clone(),
+        parent,
+        requested_any_scope,
+    )
+    .expect_err("MCP server requesting ResourceScope::Any must be denied");
+    assert!(matches!(err_scope, McpError::AuthorityAmplification { .. }));
+
+    // Case C: Parent lacks Delegate permission -> DelegationDenied!
+    let mut parent_no_delegate = parent;
+    parent_no_delegate.flags.delegate = false;
+    let err_no_delegate = McpServerPrincipal::attenuate(
+        "no-delegate-srv",
+        session_id,
+        auth_domain,
+        parent_no_delegate,
+        child_caps_read_only(),
+    )
+    .expect_err("parent without Delegate permission must be denied");
+    assert!(matches!(err_no_delegate, McpError::DelegationDenied { .. }));
+}
+
+// ============================================================================
+// TEST 3: Parent Revocation Kills Confined Child & Fails Closed
+// ============================================================================
+
+#[tokio::test]
+async fn test_3_parent_revocation_kills_confined_child_and_fails_closed() {
+    let session_id = SessionId::new(20);
+    let auth_domain = AuthorizationDomain::new("mcp-domain-test-3").unwrap();
+
+    let principal = Arc::new(
+        McpServerPrincipal::attenuate(
+            "revocable-srv",
+            session_id,
+            auth_domain.clone(),
+            parent_caps_read_and_delegate(),
+            child_caps_read_only(),
+        )
+        .expect("attenuation succeeds"),
+    );
+
+    let policy = ConfinementPolicy::new(mock_mcp_server_bin(), auth_domain.as_str());
+    let client = Arc::new(
+        StdioMcpClient::spawn_confined(
+            Arc::clone(&principal),
+            policy,
+            std::iter::empty::<&str>(),
+            McpClientConfig::default(),
+        )
+        .await
+        .expect("spawn confined MCP server"),
+    );
+
+    let pid = client.pid();
+    assert!(pid > 0);
+    assert!(
+        Path::new(&format!("/proc/{pid}/status")).exists(),
+        "confined MCP child PID {pid} must be alive before revocation"
+    );
+
+    let tools = client.list_tools().await.expect("list_tools before revoke");
+    let echo_info = tools.into_iter().find(|t| t.name == "echo").unwrap();
+    let bridged = McpBridgedTool::new(client.clone(), echo_info).expect("bridged tool");
+
+    // Trigger parent revocation!
+    let statuses = principal
+        .revoke_parent()
+        .await
+        .expect("revoke_parent must terminate child cleanly");
+    assert_eq!(statuses.len(), 1, "expected 1 confined child killed");
+    assert!(principal.is_revoked());
+
+    // Confirm confined OS child process is actually gone.
+    assert!(
+        wait_until_pid_gone(pid).await,
+        "confined MCP child PID {pid} must be dead immediately after revoke_parent()"
+    );
+
+    // Subsequent direct client calls MUST fail closed with McpError::Revoked!
+    let list_err = client
+        .list_tools()
+        .await
+        .expect_err("list_tools after revocation must fail closed");
+    assert!(
+        matches!(list_err, McpError::Revoked { .. }),
+        "expected McpError::Revoked, got {list_err:?}"
+    );
+
+    let call_err = client
+        .call_tool("echo", serde_json::json!({ "message": "after-revoke" }))
+        .await
+        .expect_err("call_tool after revocation must fail closed");
+    assert!(matches!(call_err, McpError::Revoked { .. }));
+
+    // Subsequent bridged tool execution MUST fail closed with CapabilityDenied (Revoked)!
+    let sdk_err = bridged
+        .execute(
+            make_invocation(
+                session_id,
+                99,
+                "mcp__revocable-srv__echo",
+                serde_json::json!({ "message": "should-fail" }),
+            ),
+            make_ctx(99),
+        )
+        .await
+        .expect_err("McpBridgedTool after revocation must fail closed");
+    assert!(
+        matches!(sdk_err, SdkError::CapabilityDenied(ref msg) if msg.contains("revoked")),
+        "expected CapabilityDenied(revoked), got {sdk_err:?}"
+    );
+}
+
+// ============================================================================
+// TEST 4: Per-Session Isolation (`McpToolScope` & `McpSessionRegistry`)
+// ============================================================================
+
+#[tokio::test]
+async fn test_4_per_session_scope_isolates_grants_between_sessions() {
+    let session_1 = SessionId::new(101);
+    let session_2 = SessionId::new(202);
+
+    let principal_s1 = Arc::new(
+        McpServerPrincipal::attenuate(
+            "docs",
+            session_1,
+            AuthorizationDomain::new("domain-s1").unwrap(),
+            parent_caps_read_and_delegate(),
+            child_caps_read_only(),
+        )
+        .unwrap(),
+    );
+    let principal_s2 = Arc::new(
+        McpServerPrincipal::attenuate(
+            "metrics",
+            session_2,
+            AuthorizationDomain::new("domain-s2").unwrap(),
+            parent_caps_read_and_delegate(),
+            child_caps_read_only(),
+        )
+        .unwrap(),
+    );
+
+    let mut registry = McpSessionRegistry::new();
+    registry
+        .scope_mut(session_1)
+        .register_tools(
+            Arc::clone(&principal_s1),
+            vec![McpToolInfo {
+                name: "search".to_owned(),
+                description: Some("Search private docs".to_owned()),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+        )
+        .expect("register s1 tool");
+
+    registry
+        .scope_mut(session_2)
+        .register_tools(
+            Arc::clone(&principal_s2),
+            vec![McpToolInfo {
+                name: "query".to_owned(),
+                description: Some("Query metrics".to_owned()),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+        )
+        .expect("register s2 tool");
+
+    let s1_tool = scoped_tool_name("docs", "search").unwrap();
+    let s2_tool = scoped_tool_name("metrics", "query").unwrap();
+    assert_eq!(s1_tool, "mcp__docs__search");
+    assert_eq!(s2_tool, "mcp__metrics__query");
+
+    // Session 1 sees its own tool and CANNOT see Session 2's tool.
+    assert!(registry.lookup(session_1, &s1_tool).unwrap().is_some());
+    assert!(registry.lookup(session_1, &s2_tool).unwrap().is_none());
+    assert_eq!(registry.list_for_session(session_1).unwrap().len(), 1);
+
+    // Session 2 sees its own tool and CANNOT see Session 1's tool.
+    assert!(registry.lookup(session_2, &s2_tool).unwrap().is_some());
+    assert!(registry.lookup(session_2, &s1_tool).unwrap().is_none());
+    assert_eq!(registry.list_for_session(session_2).unwrap().len(), 1);
+
+    // Cross-session access directly on Session 1's McpToolScope fails closed with SessionMismatch!
+    let s1_scope = registry.scope(session_1).unwrap();
+    let err_cross_get = s1_scope
+        .get(session_2, &s1_tool)
+        .expect_err("session 2 accessing session 1 scope must fail");
+    assert!(matches!(err_cross_get, McpError::SessionMismatch { .. }));
+
+    // Cross-session registration also fails closed with SessionMismatch!
+    let err_cross_reg = registry
+        .scope_mut(session_1)
+        .register_tools(Arc::clone(&principal_s2), vec![])
+        .expect_err("registering session 2 principal into session 1 scope must fail");
+    assert!(matches!(err_cross_reg, McpError::SessionMismatch { .. }));
+
+    // Also test McpBridgedTool rejects an invocation from Session 2 on a Session 1 server!
+    let policy_s1 = ConfinementPolicy::new(mock_mcp_server_bin(), "domain-s1");
+    let client_s1 = Arc::new(
+        StdioMcpClient::spawn_confined(
+            Arc::clone(&principal_s1),
+            policy_s1,
+            std::iter::empty::<&str>(),
+            McpClientConfig::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let echo_info = client_s1
+        .list_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "echo")
+        .unwrap();
+    let bridged_s1 = McpBridgedTool::new(client_s1.clone(), echo_info).unwrap();
+
+    let err_wrong_sess = bridged_s1
+        .execute(
+            make_invocation(
+                session_2,
+                5,
+                "mcp__docs__echo",
+                serde_json::json!({ "message": "leak" }),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect_err("session 2 invoking session 1 bridged tool must fail");
+    assert!(matches!(err_wrong_sess, SdkError::CapabilityDenied(_)));
+
+    client_s1.kill_child().await.unwrap();
+}
+
+// ============================================================================
+// TEST 5: Streamable HTTP MCP via HttpCredentialBroker (RedirectPolicy::DenyAll)
+// ============================================================================
+
+struct RecordingHttpBroker {
+    seen_requests: Mutex<Vec<HttpBrokerRequest>>,
+}
+
+impl RecordingHttpBroker {
+    fn new() -> Self {
+        Self {
+            seen_requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for RecordingHttpBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        assert_eq!(
+            req.redirect_policy,
+            RedirectPolicy::DenyAll,
+            "MCP HTTP transport MUST enforce RedirectPolicy::DenyAll"
+        );
+        self.seen_requests.lock().unwrap().push(req.clone());
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&req.body).map_err(|e| SdkError::InvalidArgument(e.to_string()))?;
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let id = parsed.get("id").cloned();
+
+        let body_json = match method {
+            "initialize" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "http-mcp-mock", "version": "1.0.0" }
+                }
+            }),
+            "notifications/initialized" => serde_json::json!({}),
+            "tools/list" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [{
+                        "name": "ping",
+                        "description": "Ping remote MCP",
+                        "inputSchema": { "type": "object" }
+                    }]
+                }
+            }),
+            "tools/call" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "pong" }],
+                    "isError": false
+                }
+            }),
+            other => {
+                return Err(SdkError::InvalidArgument(format!("unexpected method {other}")));
+            }
+        };
+
+        let mut headers = BTreeMap::new();
+        headers.insert("mcp-session-id".to_owned(), "http-sess-77".to_owned());
+
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers,
+            body: serde_json::to_vec(&body_json).unwrap(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_5_streamable_http_mcp_uses_broker_with_deny_all_redirects() {
+    let mut parent_flags = CapFlags::empty();
+    parent_flags.network_connect = true;
+    parent_flags.delegate = true;
+    let parent = CapabilitySet {
+        flags: parent_flags,
+        resource_scope: ResourceScope::Single(9),
+        secret_scope: ResourceScope::Single(3),
+    };
+    let mut child_flags = CapFlags::empty();
+    child_flags.network_connect = true;
+    let child = CapabilitySet {
+        flags: child_flags,
+        resource_scope: ResourceScope::Single(9),
+        secret_scope: ResourceScope::Single(3),
+    };
+
+    let principal = Arc::new(
+        McpServerPrincipal::attenuate(
+            "remote-http",
+            SessionId::new(50),
+            AuthorizationDomain::new("domain-http").unwrap(),
+            parent,
+            child,
+        )
+        .unwrap(),
+    );
+
+    let broker = Arc::new(RecordingHttpBroker::new());
+    let client = StreamableHttpMcpClient::connect(
+        Arc::clone(&principal),
+        "https://mcp.example.test/rpc",
+        broker.clone(),
+        Some(SecretHandleId::new("mcp-bearer-token").unwrap()),
+        Some("authorization".to_owned()),
+        Some("Bearer ".to_owned()),
+        HttpBrokerEpochs::default(),
+        McpClientConfig::default(),
+    )
+    .await
+    .expect("HTTP MCP connect must succeed via broker");
+
+    assert_eq!(client.server_info().name, "http-mcp-mock");
+    let tools = client.list_tools().await.expect("HTTP tools/list");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "ping");
+
+    let call = client
+        .call_tool("ping", serde_json::json!({}))
+        .await
+        .expect("HTTP tools/call");
+    assert_eq!(
+        call.content,
+        vec![ContentBlock::Text {
+            text: "pong".to_owned()
+        }]
+    );
+
+    let recorded = broker.seen_requests.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    for req in recorded.iter() {
+        assert_eq!(req.redirect_policy, RedirectPolicy::DenyAll);
+        assert_eq!(
+            req.secret_handle.as_ref().map(|s| s.as_str()),
+            Some("mcp-bearer-token")
+        );
+    }
+    // Verify Mcp-Session-Id propagated after initialize!
+    assert_eq!(
+        recorded[3].headers.get("mcp-session-id").map(String::as_str),
+        Some("http-sess-77")
+    );
+}
+
+// ============================================================================
+// TEST 6: Manifest Validation & Zero-Ambient Confinement Guard
+// ============================================================================
+
+#[tokio::test]
+async fn test_6_manifest_validates_and_ambient_confinement_escalation_is_rejected() {
+    let manifest = ModuleManifest::from_toml_str(module_manifest_toml())
+        .expect("oms-module.toml must parse and validate");
+    assert_eq!(manifest.module_id, ModuleId::new(MODULE_ID).unwrap());
+    assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
+    assert_eq!(manifest.module_package_version, semver::Version::new(0, 1, 0));
+    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
+    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
+    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
+    assert!(manifest.interfaces[0]
+        .capabilities
+        .iter()
+        .any(|c| matches!(c, CapabilitySpec::ProcessSpawn { .. })));
+    assert!(manifest.interfaces[0]
+        .capabilities
+        .iter()
+        .any(|c| matches!(c, CapabilitySpec::Delegate { .. })));
+
+    // Attempting to spawn with allow_network = true when principal lacks network_connect MUST fail closed!
+    let principal = Arc::new(
+        McpServerPrincipal::attenuate(
+            "net-escalation",
+            SessionId::new(77),
+            AuthorizationDomain::new("domain-77").unwrap(),
+            parent_caps_read_and_delegate(),
+            child_caps_read_only(),
+        )
+        .unwrap(),
+    );
+    let escalated_policy =
+        ConfinementPolicy::new(mock_mcp_server_bin(), "domain-77").with_allow_network(true);
+    let err = StdioMcpClient::spawn_confined(
+        principal,
+        escalated_policy,
+        std::iter::empty::<&str>(),
+        McpClientConfig::default(),
+    )
+    .await
+    .err()
+    .expect("spawning with allow_network when principal lacks network_connect must fail");
+    assert!(matches!(err, McpError::InvalidPolicy { .. }));
+}

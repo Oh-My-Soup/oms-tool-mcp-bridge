@@ -1,0 +1,28 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/tool-mcp-bridge"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/oms-tool-mcp-bridge"
+description = "MCP JSON-RPC 2.0 tool bridge enforcing transitive capability attenuation (RFC-0001 §7.7), OS confinement, and per-session MCPToolScope isolation"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["mcp_stdio_confined", "mcp_streamable_http_brokered", "per_session_scope"]
+
+[[interfaces.capabilities]]
+cap = "process_spawn"
+allowed_program_handles = ["mcp-server"]
+allow_network = false
+
+[[interfaces.capabilities]]
+cap = "delegate"
+max_depth = 1
+delegatable = [
+    { cap = "fs_read", root_handle = "workspace-root" }
+]

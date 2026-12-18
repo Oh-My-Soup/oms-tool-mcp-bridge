@@ -1,0 +1,26 @@
+[package]
+name = "oms-tool-mcp-bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+description = "Confined MCP JSON-RPC 2.0 bridge with transitive capability attenuation and per-session tool scopes for OMS v2 (RFC-0001 §7.7)"
+
+[[bin]]
+name = "oms_mock_mcp_server"
+path = "src/bin/oms_mock_mcp_server.rs"
+
+[dependencies]
+async-trait = "0.1"
+oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+oms-wire = { path = "../oms-contracts/crates/oms-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+semver = "1"
