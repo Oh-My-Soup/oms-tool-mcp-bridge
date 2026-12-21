@@ -3,8 +3,9 @@ name = "oms-tool-mcp-bridge"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Confined MCP JSON-RPC 2.0 bridge with transitive capability attenuation and per-session tool scopes for OMS v2 (RFC-0001 §7.7)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tool-mcp-bridge"
+description = "Model Context Protocol (MCP) client library that bridges server tools into OMS"
 
 [[bin]]
 name = "oms_mock_mcp_server"
