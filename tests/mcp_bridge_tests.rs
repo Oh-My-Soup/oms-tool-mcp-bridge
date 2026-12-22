@@ -4,13 +4,13 @@
 
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use oms_confinement::ConfinementPolicy;
+use oms_confinement::{ConfinementPolicy, probe_confinement_support, process_is_running};
 use oms_contracts::{
     AuthorizationDomain, BranchId, CapabilitySpec, ContentBlock, ContractSlot, HttpBrokerRequest,
     HttpBrokerResponse, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, PublisherId,
@@ -80,14 +80,19 @@ fn child_caps_read_only() -> CapabilitySet {
 }
 
 async fn wait_until_pid_gone(pid: u32) -> bool {
-    let proc_path = format!("/proc/{pid}/status");
     for _ in 0..80 {
-        if !Path::new(&proc_path).exists() {
+        if !process_is_running(pid) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    !Path::new(&proc_path).exists()
+    !process_is_running(pid)
+}
+
+/// Whether a test that starts a server has to end early, because Wine has no sandbox. The machines
+/// that run CI must have one.
+fn no_sandbox() -> bool {
+    cfg!(windows) && std::env::var_os("CI").is_none() && probe_confinement_support().is_err()
 }
 
 // ============================================================================
@@ -96,6 +101,9 @@ async fn wait_until_pid_gone(pid: u32) -> bool {
 
 #[tokio::test]
 async fn test_1_live_confined_mcp_spawn_initialize_list_and_call() {
+    if no_sandbox() {
+        return;
+    }
     let session_id = SessionId::new(1);
     let auth_domain = AuthorizationDomain::new("mcp-domain-test-1").unwrap();
 
@@ -271,6 +279,9 @@ fn test_2_transitive_attenuation_denies_authority_amplification_before_spawn() {
 
 #[tokio::test]
 async fn test_3_parent_revocation_kills_confined_child_and_fails_closed() {
+    if no_sandbox() {
+        return;
+    }
     let session_id = SessionId::new(20);
     let auth_domain = AuthorizationDomain::new("mcp-domain-test-3").unwrap();
 
@@ -300,7 +311,7 @@ async fn test_3_parent_revocation_kills_confined_child_and_fails_closed() {
     let pid = client.pid();
     assert!(pid > 0);
     assert!(
-        Path::new(&format!("/proc/{pid}/status")).exists(),
+        process_is_running(pid),
         "confined MCP child PID {pid} must be alive before revocation"
     );
 
@@ -363,6 +374,9 @@ async fn test_3_parent_revocation_kills_confined_child_and_fails_closed() {
 
 #[tokio::test]
 async fn test_4_per_session_scope_isolates_grants_between_sessions() {
+    if no_sandbox() {
+        return;
+    }
     let session_1 = SessionId::new(101);
     let session_2 = SessionId::new(202);
 

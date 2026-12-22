@@ -37,7 +37,7 @@ pub enum McpError {
     #[error("invalid confinement policy for MCP server `{server_id}`: {reason}")]
     InvalidPolicy { server_id: String, reason: String },
 
-    /// Underlying Linux OS confinement error (`oms-confinement`).
+    /// Underlying OS confinement error (`oms-confinement`).
     #[error("OS confinement error: {0}")]
     Confinement(#[from] ConfinementError),
 
