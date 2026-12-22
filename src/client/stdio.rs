@@ -9,7 +9,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_confinement::{ConfinedChild, ConfinementPolicy, spawn_confined};
+use oms_confinement::{
+    ConfinedChild, ConfinementPolicy, StdioConfig, StdioMode, spawn_confined_with_stdio,
+};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -121,6 +123,13 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         .map_err(|error| McpError::Protocol(format!("MCP server emitted non-UTF-8 line: {error}")))
 }
 
+/// Nobody reads the error stream of the server. A pipe would fill up and block it.
+const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
+    stdin: StdioMode::Piped,
+    stdout: StdioMode::Piped,
+    stderr: StdioMode::Null,
+};
+
 struct StdioTransport {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -157,7 +166,7 @@ impl StdioMcpClient {
         principal.check_active()?;
         validate_zero_ambient_confinement(&principal, &policy)?;
 
-        let mut child = spawn_confined(&policy, args)?;
+        let mut child = spawn_confined_with_stdio(&policy, args, SERVER_STDIO)?;
         let pid = child.id().unwrap_or(0);
         let stdin = child.take_stdin().ok_or_else(|| {
             McpError::TransportClosed("confined MCP server missing piped stdin".to_owned())
@@ -211,10 +220,11 @@ impl StdioMcpClient {
     /// Immediately terminate the confined MCP child process tree.
     pub async fn kill_child(&self) -> Result<(), McpError> {
         let mut guard = self.child.lock().await;
-        if let Some(mut child) = guard.take() {
+        if let Some(child) = guard.as_mut() {
             child.kill_tree().await.map_err(|error| {
                 McpError::Io(format!("failed to kill confined MCP server: {error}"))
             })?;
+            *guard = None;
         }
         Ok(())
     }
@@ -344,6 +354,16 @@ impl StdioMcpClient {
             method: method.to_owned(),
             timeout_ms: timeout.as_millis() as u64,
         })?
+    }
+}
+
+impl Drop for StdioMcpClient {
+    fn drop(&mut self) {
+        // The principal can outlive this client, so the child must leave the shared slot. If
+        // somebody holds the lock, the child is being killed already.
+        if let Ok(mut child) = self.child.try_lock() {
+            drop(child.take());
+        }
     }
 }
 

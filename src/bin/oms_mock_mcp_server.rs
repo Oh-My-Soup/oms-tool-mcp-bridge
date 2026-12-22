@@ -130,6 +130,12 @@ fn handle_request(msg: &Value) -> Option<Value> {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--fill-stderr") {
+        // More than any pipe holds.
+        let log = vec![b'.'; 4 * 1024 * 1024];
+        let _ = io::stderr().write_all(&log);
+    }
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -157,5 +163,9 @@ fn main() {
                 break;
             }
         }
+    }
+
+    if std::env::args().any(|arg| arg == "--ignore-end-of-input") {
+        std::thread::sleep(std::time::Duration::from_mins(5));
     }
 }

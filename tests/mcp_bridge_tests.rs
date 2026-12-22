@@ -810,3 +810,56 @@ async fn a_call_without_a_usable_answer_leaves_the_outcome_unknown() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_server_that_logs_a_lot_does_not_block() {
+    if no_sandbox() {
+        return;
+    }
+    let principal = McpServerPrincipal::attenuate(
+        "noisy",
+        SessionId::new(60),
+        AuthorizationDomain::new("domain-60").unwrap(),
+        parent_caps_read_and_delegate(),
+        child_caps_read_only(),
+    )
+    .unwrap();
+    let client = StdioMcpClient::spawn_confined(
+        Arc::new(principal),
+        ConfinementPolicy::new(mock_mcp_server_bin(), "domain-60"),
+        ["--fill-stderr"],
+        McpClientConfig::default(),
+    )
+    .await
+    .expect("the server must get past its log output");
+    client.kill_child().await.expect("kill");
+}
+
+#[tokio::test]
+async fn dropping_a_client_ends_its_server() {
+    if no_sandbox() {
+        return;
+    }
+    let principal = Arc::new(
+        McpServerPrincipal::attenuate(
+            "dropped",
+            SessionId::new(61),
+            AuthorizationDomain::new("domain-61").unwrap(),
+            parent_caps_read_and_delegate(),
+            child_caps_read_only(),
+        )
+        .unwrap(),
+    );
+    let client = StdioMcpClient::spawn_confined(
+        Arc::clone(&principal),
+        ConfinementPolicy::new(mock_mcp_server_bin(), "domain-61"),
+        ["--ignore-end-of-input"],
+        McpClientConfig::default(),
+    )
+    .await
+    .expect("spawn");
+    let pid = client.pid();
+    drop(client);
+    assert!(wait_until_pid_gone(pid).await, "the server still runs");
+    assert!(!principal.is_revoked());
+}
