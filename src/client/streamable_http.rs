@@ -144,6 +144,7 @@ impl StreamableHttpMcpClient {
             secret_handle: self.secret_handle.clone(),
             credential_header: self.credential_header.clone(),
             credential_prefix: self.credential_prefix.clone(),
+            credential_scope: None,
             // RFC-0001 §4.3 / B5: NEVER follow redirects blindly with credentials!
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: self.config.request_timeout.as_millis() as u64,
@@ -156,7 +157,7 @@ impl StreamableHttpMcpClient {
             .broker
             .execute_http(req)
             .await
-            .map_err(|error| McpError::HttpBroker(error.to_string()))?;
+            .map_err(McpError::HttpRequest)?;
 
         if let Some(sid) = resp
             .headers

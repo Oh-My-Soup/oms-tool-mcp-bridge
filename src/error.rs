@@ -3,6 +3,7 @@
 use oms_confinement::ConfinementError;
 use oms_contracts::SessionId;
 use oms_sdk::SdkError;
+use oms_wire::WireError;
 use thiserror::Error;
 
 /// Unified error type returned by MCP capability attenuation, session scope management,
@@ -72,6 +73,10 @@ pub enum McpError {
     #[error("MCP HTTP broker error: {0}")]
     HttpBroker(String),
 
+    /// Error of the brokered request itself. It says whether the server may have received it.
+    #[error("MCP HTTP broker error: {0}")]
+    HttpRequest(SdkError),
+
     /// I/O error communicating with the confined child process.
     #[error("MCP I/O error: {0}")]
     Io(String),
@@ -87,6 +92,15 @@ impl From<McpError> for SdkError {
             | McpError::InvalidPolicy { .. }
             | McpError::Confinement(_) => Self::CapabilityDenied(err.to_string()),
             McpError::InvalidDescriptor(msg) => Self::InvalidArgument(msg),
+            McpError::HttpRequest(error) => error,
+            McpError::Timeout { .. } => Self::TimedOut(err.to_string()),
+            // The server got the request, but its answer is missing or unusable.
+            McpError::TransportClosed(_)
+            | McpError::Io(_)
+            | McpError::Protocol(_)
+            | McpError::LineTooLong { .. } => {
+                Self::ConnectionLost(WireError::ConnectionClosed(err.to_string()))
+            }
             other => Self::Internal(other.to_string()),
         }
     }

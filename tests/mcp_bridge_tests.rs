@@ -36,6 +36,7 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in mcp-bridge test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     }
 }
 
@@ -691,4 +692,107 @@ async fn test_6_manifest_validates_and_ambient_confinement_escalation_is_rejecte
     .err()
     .expect("spawning with allow_network when principal lacks network_connect must fail");
     assert!(matches!(err, McpError::InvalidPolicy { .. }));
+}
+
+#[tokio::test]
+async fn executable_paths_need_the_read_capability() {
+    let mut principal = McpServerPrincipal::attenuate(
+        "exec-without-read",
+        SessionId::new(78),
+        AuthorizationDomain::new("domain-78").unwrap(),
+        parent_caps_read_and_delegate(),
+        child_caps_read_only(),
+    )
+    .unwrap();
+    principal.granted_caps.flags.fs_read = false;
+    let policy = ConfinementPolicy::new(mock_mcp_server_bin(), "domain-78")
+        .with_executable_paths([PathBuf::from("/usr/bin")]);
+    let err = StdioMcpClient::spawn_confined(
+        Arc::new(principal),
+        policy,
+        std::iter::empty::<&str>(),
+        McpClientConfig::default(),
+    )
+    .await
+    .err()
+    .expect("executable paths can be read, so they need fs_read");
+    assert!(
+        matches!(&err, McpError::InvalidPolicy { reason, .. } if reason.contains("fs_read")),
+        "got {err:?}"
+    );
+}
+
+/// Answers `tools/call` in a way that leaves open whether the tool ran.
+struct LosesCalls {
+    inner: RecordingHttpBroker,
+    times_out: bool,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LosesCalls {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let is_call = String::from_utf8_lossy(&req.body).contains("tools/call");
+        if is_call && self.times_out {
+            return Err(SdkError::TimedOut("no response".to_owned()));
+        }
+        let mut response = self.inner.execute_http(req).await?;
+        if is_call {
+            response.body.truncate(10);
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn a_call_without_a_usable_answer_leaves_the_outcome_unknown() {
+    let session_id = SessionId::new(51);
+    for times_out in [true, false] {
+        let mut parent_flags = CapFlags::empty();
+        parent_flags.network_connect = true;
+        parent_flags.delegate = true;
+        let mut child_flags = CapFlags::empty();
+        child_flags.network_connect = true;
+        let capabilities = |flags| CapabilitySet {
+            flags,
+            resource_scope: ResourceScope::Single(9),
+            secret_scope: ResourceScope::Empty,
+        };
+        let principal = McpServerPrincipal::attenuate(
+            "lost-http",
+            session_id,
+            AuthorizationDomain::new("domain-lost").unwrap(),
+            capabilities(parent_flags),
+            capabilities(child_flags),
+        )
+        .unwrap();
+        let client = StreamableHttpMcpClient::connect(
+            Arc::new(principal),
+            "https://mcp.example.test/rpc",
+            Arc::new(LosesCalls {
+                inner: RecordingHttpBroker::new(),
+                times_out,
+            }),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            McpClientConfig::default(),
+        )
+        .await
+        .expect("connect");
+        let ping = client.list_tools().await.expect("tools").remove(0);
+        let error = McpBridgedTool::new(Arc::new(client), ping)
+            .expect("bridged tool")
+            .execute(
+                make_invocation(session_id, 1, "mcp__lost-http__ping", serde_json::json!({})),
+                make_ctx(1),
+            )
+            .await
+            .expect_err("there is no usable answer");
+        if times_out {
+            assert!(matches!(&error, SdkError::TimedOut(_)), "{error:?}");
+        } else {
+            assert!(matches!(&error, SdkError::ConnectionLost(_)), "{error:?}");
+        }
+    }
 }

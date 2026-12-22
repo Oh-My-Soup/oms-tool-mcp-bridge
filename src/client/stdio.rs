@@ -60,10 +60,11 @@ fn validate_zero_ambient_confinement(
                     .to_owned(),
         });
     }
-    if !policy.read_only_paths.is_empty() && !principal.granted_caps.flags.fs_read {
+    let grants_read = !(policy.read_only_paths.is_empty() && policy.executable_paths.is_empty());
+    if grants_read && !principal.granted_caps.flags.fs_read {
         return Err(McpError::InvalidPolicy {
             server_id: principal.server_id.clone(),
-            reason: "confinement policy grants read_only_paths without granted fs_read capability"
+            reason: "confinement policy grants read_only_paths or executable_paths without granted fs_read capability"
                 .to_owned(),
         });
     }
@@ -309,7 +310,9 @@ impl StdioMcpClient {
                 .map_err(|error| McpError::Io(format!("flush request failed: {error}")))?;
 
             loop {
-                self.principal.check_active()?;
+                self.principal.check_active().map_err(|error| {
+                    McpError::TransportClosed(format!("while awaiting `{method}`: {error}"))
+                })?;
                 let Some(raw) = read_bounded_line(&mut transport.stdout, max_line_bytes).await?
                 else {
                     return Err(McpError::TransportClosed(format!(
