@@ -1,29 +1,23 @@
 //! MCP client over the stdin and stdout of a confined server process.
 
-use std::{
-    ffi::OsStr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{ffi::OsStr, sync::Arc};
 
 use async_trait::async_trait;
 use oms_confinement::{
-    ConfinedChild, ConfinementPolicy, StdioConfig, StdioMode, spawn_confined_with_stdio,
+    ChildSlot, ConfinementPolicy, StdioConfig, StdioMode, spawn_confined_with_stdio,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
     sync::Mutex,
 };
 
 use super::{
+    json_rpc_pipe::JsonRpcPipe,
     protocol::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
     },
-    response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
+    response::{list_all_tools, parse_call_result, parse_server_info},
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
 
@@ -73,56 +67,6 @@ fn validate_zero_ambient_confinement(
     Ok(())
 }
 
-/// Read a single `\n`-terminated UTF-8 line from `reader`, failing closed with
-/// [`McpError::LineTooLong`] if the line exceeds `max_bytes` before a newline is seen.
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Option<String>, McpError> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .await
-            .map_err(|error| McpError::Io(format!("failed reading MCP stdout: {error}")))?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-
-        if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
-            let chunk_len = pos + 1;
-            if buf.len().saturating_add(chunk_len) > max_bytes {
-                reader.consume(chunk_len);
-                return Err(McpError::LineTooLong { max_bytes });
-            }
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "`pos` was returned by `position` on `available`"
-            )]
-            buf.extend_from_slice(&available[..pos]);
-            reader.consume(chunk_len);
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-            break;
-        }
-        let chunk_len = available.len();
-        if buf.len().saturating_add(chunk_len) > max_bytes {
-            reader.consume(chunk_len);
-            return Err(McpError::LineTooLong { max_bytes });
-        }
-        buf.extend_from_slice(available);
-        reader.consume(chunk_len);
-    }
-
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|error| McpError::Protocol(format!("MCP server emitted non-UTF-8 line: {error}")))
-}
-
 /// Nobody reads the error stream of the server. A pipe would fill up and block it.
 const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
     stdin: StdioMode::Piped,
@@ -130,24 +74,20 @@ const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
     stderr: StdioMode::Null,
 };
 
-struct StdioTransport {
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
+type StdioPipe = JsonRpcPipe<ChildStdin, ChildStdout>;
 
 /// Confined NDJSON JSON-RPC 2.0 MCP client over stdin/stdout.
 ///
 /// Spawns the child server strictly through [`oms_confinement::spawn_confined`] with
-/// zero ambient bridge permissions and attaches the [`ConfinedChild`] to
+/// zero ambient bridge permissions and attaches the child to
 /// [`McpServerPrincipal`] so parent revocation immediately kills the child process tree.
 pub struct StdioMcpClient {
     principal: Arc<McpServerPrincipal>,
     config: McpClientConfig,
     server_info: McpServerInfo,
-    child: Arc<Mutex<Option<ConfinedChild>>>,
+    child: ChildSlot,
     pid: u32,
-    transport: Mutex<StdioTransport>,
-    next_id: AtomicU64,
+    pipe: Mutex<StdioPipe>,
 }
 
 impl StdioMcpClient {
@@ -178,6 +118,7 @@ impl StdioMcpClient {
         let child_slot = Arc::new(Mutex::new(Some(child)));
         principal.attach_child(Arc::clone(&child_slot)).await?;
 
+        let pipe = JsonRpcPipe::new(stdin, stdout, config.max_line_bytes);
         let mut client = Self {
             principal,
             config,
@@ -188,11 +129,7 @@ impl StdioMcpClient {
             },
             child: child_slot,
             pid,
-            transport: Mutex::new(StdioTransport {
-                stdin,
-                stdout: BufReader::new(stdout),
-            }),
-            next_id: AtomicU64::new(1),
+            pipe: Mutex::new(pipe),
         };
 
         let init_result = client.perform_initialize().await;
@@ -240,120 +177,45 @@ impl StdioMcpClient {
         });
         let result = self.rpc_request("initialize", params).await?;
         let info = parse_server_info(&result);
-        self.rpc_notify("notifications/initialized", serde_json::json!({}))
-            .await?;
+        let method = "notifications/initialized";
+        self.with_pipe(method, async |pipe| {
+            pipe.notify(method, serde_json::json!({})).await
+        })
+        .await?;
         Ok(info)
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
-    )]
-    async fn rpc_notify(&self, method: &str, params: serde_json::Value) -> Result<(), McpError> {
-        self.principal.check_active()?;
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let mut line = serde_json::to_string(&payload).map_err(|error| {
-            McpError::Protocol(format!("failed serializing notification: {error}"))
-        })?;
-        line.push('\n');
-
-        let mut transport = self.transport.lock().await;
-        tokio::time::timeout(self.config.request_timeout, async {
-            transport
-                .stdin
-                .write_all(line.as_bytes())
-                .await
-                .map_err(|error| McpError::Io(format!("write notification failed: {error}")))?;
-            transport
-                .stdin
-                .flush()
-                .await
-                .map_err(|error| McpError::Io(format!("flush notification failed: {error}")))
-        })
-        .await
-        .map_err(|_| McpError::Timeout {
-            method: method.to_owned(),
-            timeout_ms: self.config.request_timeout.as_millis() as u64,
-        })??;
-        Ok(())
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
-    )]
     async fn rpc_request(
         &self,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
-        self.principal.check_active()?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let mut line = serde_json::to_string(&request)
-            .map_err(|error| McpError::Protocol(format!("failed serializing request: {error}")))?;
-        line.push('\n');
+        self.with_pipe(method, async |pipe| pipe.request(method, params).await)
+            .await
+    }
 
-        let max_line_bytes = self.config.max_line_bytes;
+    /// Run `exchange` within the request timeout, as the only user of the pipe.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
+    )]
+    async fn with_pipe<T>(
+        &self,
+        method: &str,
+        exchange: impl AsyncFnOnce(&mut StdioPipe) -> Result<T, McpError>,
+    ) -> Result<T, McpError> {
         let timeout = self.config.request_timeout;
-
-        let mut transport = self.transport.lock().await;
-        tokio::time::timeout(timeout, async {
-            transport
-                .stdin
-                .write_all(line.as_bytes())
-                .await
-                .map_err(|error| McpError::Io(format!("write request failed: {error}")))?;
-            transport
-                .stdin
-                .flush()
-                .await
-                .map_err(|error| McpError::Io(format!("flush request failed: {error}")))?;
-
-            loop {
-                self.principal.check_active().map_err(|error| {
-                    McpError::TransportClosed(format!("while awaiting `{method}`: {error}"))
-                })?;
-                let Some(raw) = read_bounded_line(&mut transport.stdout, max_line_bytes).await?
-                else {
-                    return Err(McpError::TransportClosed(format!(
-                        "MCP server closed stdout while awaiting `{method}` response"
-                    )));
-                };
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let msg: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| {
-                    McpError::Protocol(format!("invalid JSON-RPC response from server: {error}"))
-                })?;
-
-                // Ignore asynchronous server notifications (no `id` field).
-                let Some(resp_id) = msg.get("id") else {
-                    continue;
-                };
-                if resp_id.as_u64() != Some(id) {
-                    return Err(McpError::Protocol(format!(
-                        "mismatched JSON-RPC response id: expected {id}, got {resp_id}"
-                    )));
-                }
-                return extract_jsonrpc_result(&msg);
-            }
-        })
-        .await
-        .map_err(|_| McpError::Timeout {
-            method: method.to_owned(),
-            timeout_ms: timeout.as_millis() as u64,
-        })?
+        let mut pipe = self.pipe.lock().await;
+        // The authority can have been revoked while another call used the pipe.
+        self.principal.check_active()?;
+        tokio::time::timeout(timeout, exchange(&mut pipe))
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(McpError::Timeout {
+                    method: method.to_owned(),
+                    timeout_ms: timeout.as_millis() as u64,
+                })
+            })
     }
 }
 

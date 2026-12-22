@@ -2,6 +2,7 @@
 //! `HttpCredentialBroker` with `RedirectPolicy::DenyAll`) clients (RFC-0001 §4.3, §4.4 Slot 3,
 //! §7.7).
 
+mod json_rpc_pipe;
 mod protocol;
 mod response;
 mod stdio;
