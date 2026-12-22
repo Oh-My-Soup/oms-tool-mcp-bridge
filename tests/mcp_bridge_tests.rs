@@ -18,8 +18,7 @@ use oms_contracts::{
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, HttpCredentialBroker, ProgressReporter, SdkError, Tool,
+    CancelSignal, DenyAllHostCapProxy, HttpCredentialBroker, ProgressReporter, SdkError, Tool,
     ToolExecutionContext,
 };
 use oms_tool_mcp_bridge::{
@@ -32,22 +31,9 @@ fn mock_mcp_server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_mcp_server"))
 }
 
-struct NoopHostProxy;
-
-#[async_trait]
-impl HostCapProxy for NoopHostProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused".into()))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused".into()))
-    }
-}
-
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in mcp-bridge test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
     }

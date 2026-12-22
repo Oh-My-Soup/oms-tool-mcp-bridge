@@ -6,28 +6,20 @@
 //!   which delegates directly to [`oms_kernel::delegate_capabilities`] — guaranteeing
 //!   `granted_caps ⊆ parent_caps` and denying any authority amplification BEFORE spawning.
 //! - [`McpServerPrincipal::revoke_parent`] atomically marks the principal revoked AND
-//!   immediately calls [`ConfinedChild::kill_tree`] on any attached confined MCP server.
+//!   immediately kills the process tree of any attached confined MCP server.
 //! - [`McpToolScope`] binds dynamically discovered `mcp__<server>__<tool>` descriptors
 //!   strictly to a single [`SessionId`], preventing cross-session grant leakage.
 
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    io,
-    process::ExitStatus,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::BTreeMap, process::ExitStatus, sync::Arc};
 
-use oms_confinement::ConfinedChild;
+use oms_confinement::{ChildSlot, RevocableChildren, Revoked};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, CapabilitySpec, MountMode, ResourceHandleId,
     SchedulingClass, SessionId, SpeculationClass, ToolDescriptor,
 };
 use oms_kernel::{CapabilitySet, KernelError, delegate_capabilities};
-use tokio::sync::Mutex;
 
 use crate::{client::McpToolInfo, error::McpError};
 
@@ -60,52 +52,6 @@ fn validate_mcp_segment(field: &str, value: &str) -> Result<(), McpError> {
     Ok(())
 }
 
-/// A child whose whole process tree can be killed. Tests implement it to make a kill fail.
-trait KillChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
-}
-
-impl KillChild for ConfinedChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-        self.kill_tree()
-    }
-}
-
-/// Kill the child in every slot, even after one fails, and return the first error.
-///
-/// `slots` keeps the children that could not be killed, so another call retries them.
-async fn kill_children<Child: KillChild>(
-    slots: &mut Vec<Arc<Mutex<Option<Child>>>>,
-) -> io::Result<Vec<ExitStatus>> {
-    let mut statuses = Vec::with_capacity(slots.len());
-    let mut failed = Vec::new();
-    let mut first_error = None;
-    for slot in &*slots {
-        let mut guard = slot.lock().await;
-        let Some(child) = guard.as_mut() else {
-            continue;
-        };
-        let outcome = child.kill().await;
-        match outcome {
-            Ok(status) => {
-                *guard = None;
-                statuses.push(status);
-            }
-            Err(error) => {
-                failed.push(Arc::clone(slot));
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-    }
-    *slots = failed;
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(statuses),
-    }
-}
-
 /// Authority principal representing one MCP server instance bound to a parent session.
 ///
 /// Enforces RFC-0001 §7.7 transitive attenuation (`granted_caps ⊆ parent_caps`) and
@@ -117,8 +63,7 @@ pub struct McpServerPrincipal {
     pub parent_caps: CapabilitySet,
     pub granted_caps: CapabilitySet,
     pub auth_domain: AuthorizationDomain,
-    pub revoked: AtomicBool,
-    attached_children: Mutex<Vec<Arc<Mutex<Option<ConfinedChild>>>>>,
+    children: RevocableChildren,
     #[cfg(test)]
     fail_revocation: AtomicBool,
 }
@@ -164,8 +109,7 @@ impl McpServerPrincipal {
             parent_caps,
             granted_caps,
             auth_domain,
-            revoked: AtomicBool::new(false),
-            attached_children: Mutex::new(Vec::new()),
+            children: RevocableChildren::new(),
             #[cfg(test)]
             fail_revocation: AtomicBool::new(false),
         })
@@ -173,7 +117,7 @@ impl McpServerPrincipal {
 
     /// Returns `true` if parent revocation has been triggered.
     pub fn is_revoked(&self) -> bool {
-        self.revoked.load(Ordering::SeqCst)
+        self.children.is_revoked()
     }
 
     /// Fails closed with [`McpError::Revoked`] if this principal has been revoked.
@@ -191,37 +135,23 @@ impl McpServerPrincipal {
     ///
     /// If the principal was already revoked concurrently, the child process tree is killed
     /// immediately and `Err(McpError::Revoked)` is returned.
-    pub async fn attach_child(
-        &self,
-        child_slot: Arc<Mutex<Option<ConfinedChild>>>,
-    ) -> Result<(), McpError> {
-        let mut children = self.attached_children.lock().await;
-        if self.is_revoked() {
-            drop(children);
-            if let Some(mut child) = child_slot.lock().await.take() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort kill: the caller gets Revoked either way and ConfinedChild::drop retries the kill"
-                )]
-                let _ = child.kill_tree().await;
-            }
-            return Err(McpError::Revoked {
+    pub async fn attach_child(&self, child_slot: ChildSlot) -> Result<(), McpError> {
+        self.children
+            .attach(child_slot)
+            .await
+            .map_err(|Revoked| McpError::Revoked {
                 server_id: self.server_id.clone(),
                 session_id: self.session_id,
-            });
-        }
-        children.push(child_slot);
-        Ok(())
+            })
     }
 
-    /// Revoke parent authority for this MCP server: sets `revoked = true` AND immediately
-    /// calls [`ConfinedChild::kill_tree`] terminating every attached confined child process.
+    /// Revoke parent authority for this MCP server: marks it revoked AND immediately kills the
+    /// process tree of every attached confined child.
     ///
     /// Every child is tried. If any kill fails, the first error is returned and the children
     /// that failed stay attached, so calling this again retries them.
     pub async fn revoke_parent(&self) -> Result<Vec<ExitStatus>, McpError> {
-        self.revoked.store(true, Ordering::SeqCst);
-
+        let killed = self.children.revoke().await;
         #[cfg(test)]
         if self.fail_revocation.load(Ordering::SeqCst) {
             return Err(McpError::Io(format!(
@@ -230,10 +160,7 @@ impl McpServerPrincipal {
             )));
         }
 
-        let mut slots = self.attached_children.lock().await;
-        kill_children(&mut slots)
-            .await
-            .map_err(|error| McpError::Io(format!("kill_tree failed during revocation: {error}")))
+        killed.map_err(|error| McpError::Io(format!("kill_tree failed during revocation: {error}")))
     }
 
     /// Translate this principal's attenuated [`CapabilitySet`] into static contract
@@ -247,6 +174,45 @@ impl McpServerPrincipal {
             });
         }
         caps
+    }
+
+    /// Build the scoped descriptor of the tool that this server calls `tool_name`.
+    ///
+    /// Scheduling and approval severity follow from the granted capabilities, not from anything
+    /// the server says.
+    pub(crate) fn tool_descriptor(
+        &self,
+        tool_name: &str,
+        description: Option<String>,
+        input_schema: serde_json::Value,
+    ) -> Result<ToolDescriptor, McpError> {
+        let flags = self.granted_caps.flags;
+        let scheduling_class = if flags.fs_write || flags.process_spawn {
+            SchedulingClass::Exec
+        } else {
+            SchedulingClass::Read
+        };
+        let approval_severity = if flags.fs_write || flags.network_connect || flags.process_spawn {
+            ApprovalSeverity::High
+        } else {
+            ApprovalSeverity::Medium
+        };
+        Ok(ToolDescriptor {
+            tool_id: scoped_tool_name(&self.server_id, tool_name)?,
+            description: description.unwrap_or_else(|| {
+                format!(
+                    "Bridged MCP tool `{tool_name}` from server `{}`",
+                    self.server_id
+                )
+            }),
+            input_schema_json: input_schema,
+            scheduling_class,
+            conflict_footprint: None,
+            approval_severity,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::LazyXdev,
+            required_capabilities: self.descriptor_capabilities(),
+        })
     }
 }
 
@@ -305,41 +271,10 @@ impl McpToolScope {
         principal.check_active()?;
 
         let mut registered = Vec::with_capacity(discovered.len());
-        let scheduling_class = if principal.granted_caps.flags.fs_write
-            || principal.granted_caps.flags.process_spawn
-        {
-            SchedulingClass::Exec
-        } else {
-            SchedulingClass::Read
-        };
-        let approval_severity = if principal.granted_caps.flags.fs_write
-            || principal.granted_caps.flags.network_connect
-            || principal.granted_caps.flags.process_spawn
-        {
-            ApprovalSeverity::High
-        } else {
-            ApprovalSeverity::Medium
-        };
-        let required_capabilities = principal.descriptor_capabilities();
-
         for info in discovered {
-            let qualified = scoped_tool_name(&principal.server_id, &info.name)?;
-            let descriptor = ToolDescriptor {
-                tool_id: qualified.clone(),
-                description: info.description.unwrap_or_else(|| {
-                    format!(
-                        "MCP tool `{}` on server `{}`",
-                        info.name, principal.server_id
-                    )
-                }),
-                input_schema_json: info.input_schema,
-                scheduling_class,
-                conflict_footprint: None,
-                approval_severity,
-                speculation_class: SpeculationClass::None,
-                mount_mode: MountMode::LazyXdev,
-                required_capabilities: required_capabilities.clone(),
-            };
+            let descriptor =
+                principal.tool_descriptor(&info.name, info.description, info.input_schema)?;
+            let qualified = descriptor.tool_id.clone();
             let entry = ScopedMcpTool {
                 qualified_name: qualified.clone(),
                 server_id: principal.server_id.clone(),
@@ -480,54 +415,9 @@ impl McpSessionRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::future::ready;
-
     use oms_kernel::{CapFlags, ResourceScope};
 
     use super::*;
-
-    struct FakeChild {
-        name: &'static str,
-        failures_left: u32,
-    }
-
-    impl KillChild for FakeChild {
-        fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-            ready(match self.failures_left.checked_sub(1) {
-                Some(left) => {
-                    self.failures_left = left;
-                    Err(io::Error::other(self.name))
-                }
-                None => Ok(ExitStatus::default()),
-            })
-        }
-    }
-
-    fn slot(name: &'static str, failures_left: u32) -> Arc<Mutex<Option<FakeChild>>> {
-        Arc::new(Mutex::new(Some(FakeChild {
-            name,
-            failures_left,
-        })))
-    }
-
-    #[tokio::test]
-    async fn failed_kill_does_not_stop_the_others_and_is_retried() {
-        let second = slot("second", 0);
-        let mut slots = vec![slot("first", 1), Arc::clone(&second), slot("third", 1)];
-
-        let error = kill_children(&mut slots)
-            .await
-            .expect_err("a failed kill must be reported");
-        assert_eq!(error.to_string(), "first");
-        assert!(second.lock().await.is_none(), "second child must be killed");
-        assert_eq!(slots.len(), 2, "failed children must stay tracked");
-
-        let statuses = kill_children(&mut slots)
-            .await
-            .expect("the retry must kill the remaining children");
-        assert_eq!(statuses.len(), 2);
-        assert!(slots.is_empty());
-    }
 
     fn principal(server_id: &str, session_id: SessionId) -> Arc<McpServerPrincipal> {
         let mut flags = CapFlags::empty();

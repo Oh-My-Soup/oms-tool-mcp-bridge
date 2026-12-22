@@ -5,14 +5,16 @@
 
 #![forbid(unsafe_code)]
 
+mod bridged_tool;
 pub mod client;
 pub mod error;
 pub mod scope;
 
+pub use bridged_tool::McpBridgedTool;
 pub use client::{
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MCP_REQUEST_TIMEOUT, HttpBrokerEpochs, MCP_PROTOCOL_VERSION,
-    McpBridgedTool, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo, McpTransportClient,
-    StdioMcpClient, StreamableHttpMcpClient,
+    McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo, McpTransportClient, StdioMcpClient,
+    StreamableHttpMcpClient,
 };
 pub use error::McpError;
 pub use scope::{

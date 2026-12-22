@@ -26,7 +26,7 @@ Bridged tools are named `mcp__<server>__<tool>`. Revoking the parent's authority
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-contracts` and `oms-engine` next to this repo.
+Requires Rust 1.100.1. Clone `oms-contracts`, `oms-engine` and `oms-platform` next to this repo.
 
 ```bash
 cargo test
