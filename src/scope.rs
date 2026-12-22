@@ -235,7 +235,8 @@ pub struct ScopedMcpTool {
 pub struct McpToolScope {
     session_id: SessionId,
     tools: BTreeMap<String, ScopedMcpTool>,
-    principals: BTreeMap<String, Arc<McpServerPrincipal>>,
+    /// Every principal that tools were registered for. A server that was started again has several.
+    principals: Vec<Arc<McpServerPrincipal>>,
 }
 
 impl McpToolScope {
@@ -244,7 +245,7 @@ impl McpToolScope {
         Self {
             session_id,
             tools: BTreeMap::new(),
-            principals: BTreeMap::new(),
+            principals: Vec::new(),
         }
     }
 
@@ -256,7 +257,7 @@ impl McpToolScope {
     /// Register dynamically discovered tools from `principal` under `mcp__<server>__<tool>`.
     ///
     /// Rejects cross-session principals ([`McpError::SessionMismatch`]) and already-revoked
-    /// principals ([`McpError::Revoked`]).
+    /// principals ([`McpError::Revoked`]). If any tool is invalid, none is registered.
     pub fn register_tools(
         &mut self,
         principal: Arc<McpServerPrincipal>,
@@ -270,25 +271,33 @@ impl McpToolScope {
         }
         principal.check_active()?;
 
-        let mut registered = Vec::with_capacity(discovered.len());
+        let mut entries = Vec::with_capacity(discovered.len());
         for info in discovered {
             let descriptor =
                 principal.tool_descriptor(&info.name, info.description, info.input_schema)?;
-            let qualified = descriptor.tool_id.clone();
-            let entry = ScopedMcpTool {
-                qualified_name: qualified.clone(),
+            entries.push(ScopedMcpTool {
+                qualified_name: descriptor.tool_id.clone(),
                 server_id: principal.server_id.clone(),
                 remote_tool_name: info.name,
-                descriptor: descriptor.clone(),
+                descriptor,
                 principal: Arc::clone(&principal),
-            };
-            self.tools.insert(qualified, entry);
-            registered.push(descriptor);
+            });
         }
 
-        self.principals
-            .insert(principal.server_id.clone(), principal);
-
+        let registered = entries
+            .iter()
+            .map(|entry| entry.descriptor.clone())
+            .collect();
+        for entry in entries {
+            self.tools.insert(entry.qualified_name.clone(), entry);
+        }
+        if !self
+            .principals
+            .iter()
+            .any(|known| Arc::ptr_eq(known, &principal))
+        {
+            self.principals.push(principal);
+        }
         Ok(registered)
     }
 
@@ -338,11 +347,11 @@ impl McpToolScope {
     /// Every server is revoked and every tool is removed. If a child could not be killed, the
     /// first error is returned and its server is kept, so calling this again retries it.
     pub async fn revoke_all(&mut self) -> Result<(), McpError> {
-        let mut failed = BTreeMap::new();
+        let mut failed = Vec::new();
         let mut first_error = None;
-        for (server_id, principal) in &self.principals {
+        for principal in &self.principals {
             if let Err(error) = principal.revoke_parent().await {
-                failed.insert(server_id.clone(), Arc::clone(principal));
+                failed.push(Arc::clone(principal));
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -474,7 +483,12 @@ mod tests {
             .scope(session_id)
             .expect("the session must be kept for a retry");
         assert!(scope.tools.is_empty());
-        assert_eq!(scope.principals.keys().collect::<Vec<_>>(), ["a-failing"]);
+        let kept: Vec<_> = scope
+            .principals
+            .iter()
+            .map(|server| server.server_id.as_str())
+            .collect();
+        assert_eq!(kept, ["a-failing"]);
 
         failing.fail_revocation.store(false, Ordering::SeqCst);
         registry
@@ -482,5 +496,41 @@ mod tests {
             .await
             .expect("the retry must succeed");
         assert!(registry.scope(session_id).is_none());
+    }
+
+    fn tool(name: &str) -> McpToolInfo {
+        McpToolInfo {
+            name: name.to_owned(),
+            description: None,
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_a_session_reaches_every_start_of_a_server() {
+        let session_id = SessionId::new(8);
+        let mut scope = McpToolScope::new(session_id);
+        let starts = [principal("docs", session_id), principal("docs", session_id)];
+        for started in &starts {
+            scope
+                .register_tools(Arc::clone(started), vec![tool("search")])
+                .expect("register tools");
+        }
+
+        scope.revoke_all().await.expect("revoke");
+        assert!(starts.iter().all(|started| started.is_revoked()));
+    }
+
+    #[test]
+    fn one_invalid_tool_registers_none() {
+        let session_id = SessionId::new(9);
+        let mut scope = McpToolScope::new(session_id);
+        scope
+            .register_tools(
+                principal("docs", session_id),
+                vec![tool("search"), tool("not valid")],
+            )
+            .expect_err("a name with a space is refused");
+        assert_eq!(scope.list_descriptors(session_id).expect("list"), []);
     }
 }
