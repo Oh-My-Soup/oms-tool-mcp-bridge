@@ -10,7 +10,7 @@ oms-next module enable mcp --apply
 
 `mcp-bridge` also works as an alias for `mcp` in that command.
 
-`oms-next` has no config key or environment variable for adding MCP servers yet. Enabling the module compiles the bridge in but registers no tools. To connect a server, use the library from Rust:
+`oms-next` has no config key or environment variable for adding MCP servers yet. Enabling the module compiles the bridge in but registers no tools. This repo does not build the `bin/oms-tool-mcp-bridge` program named in `oms-module.toml`, so the module cannot be installed from a module store. To connect a server, use the library from Rust:
 
 - `McpServerPrincipal::attenuate` limits the server to a subset of the parent session's capabilities.
 - `StdioMcpClient::spawn_confined` starts a local server in a sandbox, using a `ConfinementPolicy` and arguments that you supply.

@@ -12,6 +12,8 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
+    io,
     process::ExitStatus,
     sync::{
         Arc,
@@ -58,6 +60,52 @@ fn validate_mcp_segment(field: &str, value: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+/// A child whose whole process tree can be killed. Tests implement it to make a kill fail.
+trait KillChild {
+    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
+}
+
+impl KillChild for ConfinedChild {
+    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+        self.kill_tree()
+    }
+}
+
+/// Kill the child in every slot, even after one fails, and return the first error.
+///
+/// `slots` keeps the children that could not be killed, so another call retries them.
+async fn kill_children<Child: KillChild>(
+    slots: &mut Vec<Arc<Mutex<Option<Child>>>>,
+) -> io::Result<Vec<ExitStatus>> {
+    let mut statuses = Vec::with_capacity(slots.len());
+    let mut failed = Vec::new();
+    let mut first_error = None;
+    for slot in &*slots {
+        let mut guard = slot.lock().await;
+        let Some(child) = guard.as_mut() else {
+            continue;
+        };
+        let outcome = child.kill().await;
+        match outcome {
+            Ok(status) => {
+                *guard = None;
+                statuses.push(status);
+            }
+            Err(error) => {
+                failed.push(Arc::clone(slot));
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    *slots = failed;
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(statuses),
+    }
+}
+
 /// Authority principal representing one MCP server instance bound to a parent session.
 ///
 /// Enforces RFC-0001 §7.7 transitive attenuation (`granted_caps ⊆ parent_caps`) and
@@ -71,6 +119,8 @@ pub struct McpServerPrincipal {
     pub auth_domain: AuthorizationDomain,
     pub revoked: AtomicBool,
     attached_children: Mutex<Vec<Arc<Mutex<Option<ConfinedChild>>>>>,
+    #[cfg(test)]
+    fail_revocation: AtomicBool,
 }
 
 impl McpServerPrincipal {
@@ -116,6 +166,8 @@ impl McpServerPrincipal {
             auth_domain,
             revoked: AtomicBool::new(false),
             attached_children: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_revocation: AtomicBool::new(false),
         })
     }
 
@@ -164,26 +216,24 @@ impl McpServerPrincipal {
 
     /// Revoke parent authority for this MCP server: sets `revoked = true` AND immediately
     /// calls [`ConfinedChild::kill_tree`] terminating every attached confined child process.
+    ///
+    /// Every child is tried. If any kill fails, the first error is returned and the children
+    /// that failed stay attached, so calling this again retries them.
     pub async fn revoke_parent(&self) -> Result<Vec<ExitStatus>, McpError> {
         self.revoked.store(true, Ordering::SeqCst);
 
-        let slots = {
-            let mut guard = self.attached_children.lock().await;
-            std::mem::take(&mut *guard)
-        };
-
-        let mut statuses = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let child_opt = slot.lock().await.take();
-            if let Some(mut child) = child_opt {
-                let status = child.kill_tree().await.map_err(|error| {
-                    McpError::Io(format!("kill_tree failed during revocation: {error}"))
-                })?;
-                statuses.push(status);
-            }
+        #[cfg(test)]
+        if self.fail_revocation.load(Ordering::SeqCst) {
+            return Err(McpError::Io(format!(
+                "injected failure for {}",
+                self.server_id
+            )));
         }
 
-        Ok(statuses)
+        let mut slots = self.attached_children.lock().await;
+        kill_children(&mut slots)
+            .await
+            .map_err(|error| McpError::Io(format!("kill_tree failed during revocation: {error}")))
     }
 
     /// Translate this principal's attenuated [`CapabilitySet`] into static contract
@@ -349,14 +399,26 @@ impl McpToolScope {
     }
 
     /// Revoke all MCP servers registered in this session and terminate their confined children.
+    ///
+    /// Every server is revoked and every tool is removed. If a child could not be killed, the
+    /// first error is returned and its server is kept, so calling this again retries it.
     pub async fn revoke_all(&mut self) -> Result<(), McpError> {
-        let principals: Vec<Arc<McpServerPrincipal>> = self.principals.values().cloned().collect();
-        for principal in principals {
-            principal.revoke_parent().await?;
+        let mut failed = BTreeMap::new();
+        let mut first_error = None;
+        for (server_id, principal) in &self.principals {
+            if let Err(error) = principal.revoke_parent().await {
+                failed.insert(server_id.clone(), Arc::clone(principal));
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
         self.tools.clear();
-        self.principals.clear();
-        Ok(())
+        self.principals = failed;
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -404,10 +466,131 @@ impl McpSessionRegistry {
     }
 
     /// Revoke and tear down all MCP servers bound to `session_id`.
+    ///
+    /// On error the session keeps the servers that could not be killed, so calling this again
+    /// retries them.
     pub async fn revoke_session(&mut self, session_id: SessionId) -> Result<(), McpError> {
-        if let Some(mut scope) = self.scopes.remove(&session_id) {
+        if let Some(scope) = self.scopes.get_mut(&session_id) {
             scope.revoke_all().await?;
+            self.scopes.remove(&session_id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+
+    use oms_kernel::{CapFlags, ResourceScope};
+
+    use super::*;
+
+    struct FakeChild {
+        name: &'static str,
+        failures_left: u32,
+    }
+
+    impl KillChild for FakeChild {
+        fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+            ready(match self.failures_left.checked_sub(1) {
+                Some(left) => {
+                    self.failures_left = left;
+                    Err(io::Error::other(self.name))
+                }
+                None => Ok(ExitStatus::default()),
+            })
+        }
+    }
+
+    fn slot(name: &'static str, failures_left: u32) -> Arc<Mutex<Option<FakeChild>>> {
+        Arc::new(Mutex::new(Some(FakeChild {
+            name,
+            failures_left,
+        })))
+    }
+
+    #[tokio::test]
+    async fn failed_kill_does_not_stop_the_others_and_is_retried() {
+        let second = slot("second", 0);
+        let mut slots = vec![slot("first", 1), Arc::clone(&second), slot("third", 1)];
+
+        let error = kill_children(&mut slots)
+            .await
+            .expect_err("a failed kill must be reported");
+        assert_eq!(error.to_string(), "first");
+        assert!(second.lock().await.is_none(), "second child must be killed");
+        assert_eq!(slots.len(), 2, "failed children must stay tracked");
+
+        let statuses = kill_children(&mut slots)
+            .await
+            .expect("the retry must kill the remaining children");
+        assert_eq!(statuses.len(), 2);
+        assert!(slots.is_empty());
+    }
+
+    fn principal(server_id: &str, session_id: SessionId) -> Arc<McpServerPrincipal> {
+        let mut flags = CapFlags::empty();
+        flags.fs_read = true;
+        let requested = CapabilitySet {
+            flags,
+            resource_scope: ResourceScope::Single(1),
+            secret_scope: ResourceScope::Empty,
+        };
+        let mut parent = requested;
+        parent.flags.delegate = true;
+        Arc::new(
+            McpServerPrincipal::attenuate(
+                server_id,
+                session_id,
+                AuthorizationDomain::new("revoke-session").expect("valid domain"),
+                parent,
+                requested,
+            )
+            .expect("attenuation succeeds"),
+        )
+    }
+
+    #[tokio::test]
+    async fn failed_session_revocation_revokes_every_server_and_can_be_retried() {
+        let session_id = SessionId::new(7);
+        let failing = principal("a-failing", session_id);
+        let healthy = principal("b-healthy", session_id);
+        failing.fail_revocation.store(true, Ordering::SeqCst);
+
+        let mut registry = McpSessionRegistry::new();
+        for server in [&failing, &healthy] {
+            registry
+                .scope_mut(session_id)
+                .register_tools(
+                    Arc::clone(server),
+                    vec![McpToolInfo {
+                        name: "echo".to_owned(),
+                        description: None,
+                        input_schema: serde_json::json!({ "type": "object" }),
+                    }],
+                )
+                .expect("register tools");
+        }
+
+        let error = registry
+            .revoke_session(session_id)
+            .await
+            .expect_err("a failed revocation must be reported");
+        assert!(matches!(&error, McpError::Io(reason) if reason.contains("a-failing")));
+        assert!(failing.is_revoked());
+        assert!(healthy.is_revoked(), "later servers must be revoked too");
+        let scope = registry
+            .scope(session_id)
+            .expect("the session must be kept for a retry");
+        assert!(scope.tools.is_empty());
+        assert_eq!(scope.principals.keys().collect::<Vec<_>>(), ["a-failing"]);
+
+        failing.fail_revocation.store(false, Ordering::SeqCst);
+        registry
+            .revoke_session(session_id)
+            .await
+            .expect("the retry must succeed");
+        assert!(registry.scope(session_id).is_none());
     }
 }
