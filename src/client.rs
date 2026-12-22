@@ -2,10 +2,18 @@
 //! `HttpCredentialBroker` with `RedirectPolicy::DenyAll`) clients, plus [`McpBridgedTool`]
 //! implementing [`oms_sdk::Tool`] (RFC-0001 §4.3, §4.4 Slot 3, §7.7).
 
-use crate::error::McpError;
-use crate::scope::{scoped_tool_name, McpServerPrincipal};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined, ConfinedChild, ConfinementPolicy};
+use oms_confinement::{ConfinedChild, ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     ApprovalSeverity, CapabilityEpoch, ContentBlock, HttpBrokerRequest, LeaseEpoch, MountMode,
     PolicyEpoch, RedirectPolicy, SchedulingClass, SecretHandleId, SpeculationClass, ToolDescriptor,
@@ -13,14 +21,16 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::Mutex;
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, ChildStdout},
+    sync::Mutex,
+};
+
+use crate::{
+    error::McpError,
+    scope::{McpServerPrincipal, scoped_tool_name},
+};
 
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -132,8 +142,9 @@ fn validate_zero_ambient_confinement(
     if !policy.read_write_paths.is_empty() && !principal.granted_caps.flags.fs_write {
         return Err(McpError::InvalidPolicy {
             server_id: principal.server_id.clone(),
-            reason: "confinement policy grants read_write_paths without granted fs_write capability"
-                .to_owned(),
+            reason:
+                "confinement policy grants read_write_paths without granted fs_write capability"
+                    .to_owned(),
         });
     }
     if !policy.read_only_paths.is_empty() && !principal.granted_caps.flags.fs_read {
@@ -416,7 +427,9 @@ impl McpTransportClient for StdioMcpClient {
     }
 
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
-        let result = self.rpc_request("tools/list", serde_json::json!({})).await?;
+        let result = self
+            .rpc_request("tools/list", serde_json::json!({}))
+            .await?;
         parse_tool_list(&result)
     }
 
@@ -668,10 +681,7 @@ pub struct McpBridgedTool {
 
 impl McpBridgedTool {
     /// Construct an [`McpBridgedTool`] from an MCP client and discovered [`McpToolInfo`].
-    pub fn new(
-        client: Arc<dyn McpTransportClient>,
-        info: McpToolInfo,
-    ) -> Result<Self, McpError> {
+    pub fn new(client: Arc<dyn McpTransportClient>, info: McpToolInfo) -> Result<Self, McpError> {
         let principal = Arc::clone(client.principal());
         principal.check_active()?;
         let qualified = scoped_tool_name(&principal.server_id, &info.name)?;
@@ -858,9 +868,9 @@ fn parse_server_info(result: &serde_json::Value) -> McpServerInfo {
 }
 
 fn parse_tool_list(result: &serde_json::Value) -> Result<Vec<McpToolInfo>, McpError> {
-    let tools_val = result
-        .get("tools")
-        .ok_or_else(|| McpError::Protocol("MCP tools/list result missing `tools` array".to_owned()))?;
+    let tools_val = result.get("tools").ok_or_else(|| {
+        McpError::Protocol("MCP tools/list result missing `tools` array".to_owned())
+    })?;
     serde_json::from_value(tools_val.clone())
         .map_err(|e| McpError::Protocol(format!("invalid MCP tools/list entry: {e}")))
 }

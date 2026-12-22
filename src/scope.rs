@@ -10,19 +10,24 @@
 //! - [`McpToolScope`] binds dynamically discovered `mcp__<server>__<tool>` descriptors
 //!   strictly to a single [`SessionId`], preventing cross-session grant leakage.
 
-use crate::client::McpToolInfo;
-use crate::error::McpError;
+use std::{
+    collections::BTreeMap,
+    process::ExitStatus,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use oms_confinement::ConfinedChild;
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, CapabilitySpec, MountMode, ResourceHandleId,
     SchedulingClass, SessionId, SpeculationClass, ToolDescriptor,
 };
-use oms_kernel::{delegate_capabilities, CapabilitySet, KernelError};
-use std::collections::BTreeMap;
-use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use oms_kernel::{CapabilitySet, KernelError, delegate_capabilities};
 use tokio::sync::Mutex;
+
+use crate::{client::McpToolInfo, error::McpError};
 
 /// Format and validate a scoped MCP tool identifier: `mcp__<server>__<tool>`.
 pub fn scoped_tool_name(server_id: &str, tool_name: &str) -> Result<String, McpError> {
@@ -167,10 +172,9 @@ impl McpServerPrincipal {
         for slot in slots {
             let child_opt = slot.lock().await.take();
             if let Some(mut child) = child_opt {
-                let status = child
-                    .kill_tree()
-                    .await
-                    .map_err(|e| McpError::Io(format!("kill_tree failed during revocation: {e}")))?;
+                let status = child.kill_tree().await.map_err(|e| {
+                    McpError::Io(format!("kill_tree failed during revocation: {e}"))
+                })?;
                 statuses.push(status);
             }
         }
@@ -268,9 +272,12 @@ impl McpToolScope {
             let qualified = scoped_tool_name(&principal.server_id, &info.name)?;
             let descriptor = ToolDescriptor {
                 tool_id: qualified.clone(),
-                description: info
-                    .description
-                    .unwrap_or_else(|| format!("MCP tool `{}` on server `{}`", info.name, principal.server_id)),
+                description: info.description.unwrap_or_else(|| {
+                    format!(
+                        "MCP tool `{}` on server `{}`",
+                        info.name, principal.server_id
+                    )
+                }),
                 input_schema_json: info.input_schema,
                 scheduling_class,
                 conflict_footprint: None,

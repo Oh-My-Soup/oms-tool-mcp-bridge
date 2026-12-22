@@ -10,13 +10,13 @@ pub mod error;
 pub mod scope;
 
 pub use client::{
-    HttpBrokerEpochs, McpBridgedTool, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
-    McpTransportClient, StdioMcpClient, StreamableHttpMcpClient, DEFAULT_MAX_LINE_BYTES,
-    DEFAULT_MCP_REQUEST_TIMEOUT, MCP_PROTOCOL_VERSION,
+    DEFAULT_MAX_LINE_BYTES, DEFAULT_MCP_REQUEST_TIMEOUT, HttpBrokerEpochs, MCP_PROTOCOL_VERSION,
+    McpBridgedTool, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo, McpTransportClient,
+    StdioMcpClient, StreamableHttpMcpClient,
 };
 pub use error::McpError;
 pub use scope::{
-    scoped_tool_name, McpServerPrincipal, McpSessionRegistry, McpToolScope, ScopedMcpTool,
+    McpServerPrincipal, McpSessionRegistry, McpToolScope, ScopedMcpTool, scoped_tool_name,
 };
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.

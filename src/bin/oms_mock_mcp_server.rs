@@ -5,8 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
+
+use serde_json::{Value, json};
 
 fn handle_request(msg: Value) -> Option<Value> {
     let method = msg.get("method")?.as_str()?;
@@ -67,7 +68,10 @@ fn handle_request(msg: Value) -> Option<Value> {
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
             match tool_name {
                 "echo" => {

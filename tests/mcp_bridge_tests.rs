@@ -2,6 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use async_trait::async_trait;
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::{
@@ -16,14 +23,10 @@ use oms_sdk::{
     ToolExecutionContext,
 };
 use oms_tool_mcp_bridge::{
-    module_manifest_toml, scoped_tool_name, HttpBrokerEpochs, McpBridgedTool, McpClientConfig,
-    McpError, McpServerPrincipal, McpSessionRegistry, McpToolInfo, McpToolScope,
-    McpTransportClient, StdioMcpClient, StreamableHttpMcpClient, MODULE_ID,
+    HttpBrokerEpochs, MODULE_ID, McpBridgedTool, McpClientConfig, McpError, McpServerPrincipal,
+    McpSessionRegistry, McpToolInfo, McpToolScope, McpTransportClient, StdioMcpClient,
+    StreamableHttpMcpClient, module_manifest_toml, scoped_tool_name,
 };
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 fn mock_mcp_server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_mcp_server"))
@@ -154,10 +157,12 @@ async fn test_1_live_confined_mcp_spawn_initialize_list_and_call() {
         .register_tools(Arc::clone(&principal), tools)
         .expect("register tools in scope");
     assert_eq!(descriptors.len(), 2);
-    assert!(scope
-        .get(session_id, "mcp__mock-srv__echo")
-        .unwrap()
-        .is_some());
+    assert!(
+        scope
+            .get(session_id, "mcp__mock-srv__echo")
+            .unwrap()
+            .is_some()
+    );
 
     // 3. Execute through `McpBridgedTool` (`oms_sdk::Tool`)
     let echo_tool =
@@ -505,8 +510,8 @@ impl HttpCredentialBroker for RecordingHttpBroker {
         );
         self.seen_requests.lock().unwrap().push(req.clone());
 
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&req.body).map_err(|e| SdkError::InvalidArgument(e.to_string()))?;
+        let parsed: serde_json::Value = serde_json::from_slice(&req.body)
+            .map_err(|e| SdkError::InvalidArgument(e.to_string()))?;
         let method = parsed["method"].as_str().unwrap_or_default();
         let id = parsed.get("id").cloned();
 
@@ -541,7 +546,9 @@ impl HttpCredentialBroker for RecordingHttpBroker {
                 }
             }),
             other => {
-                return Err(SdkError::InvalidArgument(format!("unexpected method {other}")));
+                return Err(SdkError::InvalidArgument(format!(
+                    "unexpected method {other}"
+                )));
             }
         };
 
@@ -628,7 +635,10 @@ async fn test_5_streamable_http_mcp_uses_broker_with_deny_all_redirects() {
     }
     // Verify Mcp-Session-Id propagated after initialize!
     assert_eq!(
-        recorded[3].headers.get("mcp-session-id").map(String::as_str),
+        recorded[3]
+            .headers
+            .get("mcp-session-id")
+            .map(String::as_str),
         Some("http-sess-77")
     );
 }
@@ -643,19 +653,26 @@ async fn test_6_manifest_validates_and_ambient_confinement_escalation_is_rejecte
         .expect("oms-module.toml must parse and validate");
     assert_eq!(manifest.module_id, ModuleId::new(MODULE_ID).unwrap());
     assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
-    assert_eq!(manifest.module_package_version, semver::Version::new(0, 1, 0));
+    assert_eq!(
+        manifest.module_package_version,
+        semver::Version::new(0, 1, 0)
+    );
     assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
     assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
     assert_eq!(manifest.interfaces.len(), 1);
     assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
-    assert!(manifest.interfaces[0]
-        .capabilities
-        .iter()
-        .any(|c| matches!(c, CapabilitySpec::ProcessSpawn { .. })));
-    assert!(manifest.interfaces[0]
-        .capabilities
-        .iter()
-        .any(|c| matches!(c, CapabilitySpec::Delegate { .. })));
+    assert!(
+        manifest.interfaces[0]
+            .capabilities
+            .iter()
+            .any(|c| matches!(c, CapabilitySpec::ProcessSpawn { .. }))
+    );
+    assert!(
+        manifest.interfaces[0]
+            .capabilities
+            .iter()
+            .any(|c| matches!(c, CapabilitySpec::Delegate { .. }))
+    );
 
     // Attempting to spawn with allow_network = true when principal lacks network_connect MUST fail closed!
     let principal = Arc::new(
