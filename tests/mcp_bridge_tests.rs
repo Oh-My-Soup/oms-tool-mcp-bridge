@@ -126,8 +126,8 @@ async fn test_1_live_confined_mcp_spawn_initialize_list_and_call() {
     // Zero ambient bridge permissions: empty read_only_paths, empty read_write_paths,
     // allow_network = false, allow_subprocess = false!
     let policy = ConfinementPolicy::new(mock_mcp_server_bin(), auth_domain.as_str());
-    assert!(policy.read_only_paths.is_empty());
-    assert!(policy.read_write_paths.is_empty());
+    assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+    assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
     assert!(!policy.allow_network);
     assert!(!policy.allow_subprocess);
 
@@ -148,8 +148,16 @@ async fn test_1_live_confined_mcp_spawn_initialize_list_and_call() {
     // 1. Discover tools via `tools/list`
     let tools = client.list_tools().await.expect("tools/list must succeed");
     assert_eq!(tools.len(), 2);
-    let echo_info = tools.iter().find(|t| t.name == "echo").cloned().unwrap();
-    let add_info = tools.iter().find(|t| t.name == "add").cloned().unwrap();
+    let echo_info = tools
+        .iter()
+        .find(|tool| tool.name == "echo")
+        .cloned()
+        .unwrap();
+    let add_info = tools
+        .iter()
+        .find(|tool| tool.name == "add")
+        .cloned()
+        .unwrap();
 
     // 2. Register into per-session McpToolScope
     let mut scope = McpToolScope::new(session_id);
@@ -310,7 +318,7 @@ async fn test_3_parent_revocation_kills_confined_child_and_fails_closed() {
     );
 
     let tools = client.list_tools().await.expect("list_tools before revoke");
-    let echo_info = tools.into_iter().find(|t| t.name == "echo").unwrap();
+    let echo_info = tools.into_iter().find(|tool| tool.name == "echo").unwrap();
     let bridged = McpBridgedTool::new(client.clone(), echo_info).expect("bridged tool");
 
     // Trigger parent revocation!
@@ -463,7 +471,7 @@ async fn test_4_per_session_scope_isolates_grants_between_sessions() {
         .await
         .unwrap()
         .into_iter()
-        .find(|t| t.name == "echo")
+        .find(|tool| tool.name == "echo")
         .unwrap();
     let bridged_s1 = McpBridgedTool::new(client_s1.clone(), echo_info).unwrap();
 
@@ -511,7 +519,7 @@ impl HttpCredentialBroker for RecordingHttpBroker {
         self.seen_requests.lock().unwrap().push(req.clone());
 
         let parsed: serde_json::Value = serde_json::from_slice(&req.body)
-            .map_err(|e| SdkError::InvalidArgument(e.to_string()))?;
+            .map_err(|error| SdkError::InvalidArgument(error.to_string()))?;
         let method = parsed["method"].as_str().unwrap_or_default();
         let id = parsed.get("id").cloned();
 
@@ -629,7 +637,7 @@ async fn test_5_streamable_http_mcp_uses_broker_with_deny_all_redirects() {
     for req in recorded.iter() {
         assert_eq!(req.redirect_policy, RedirectPolicy::DenyAll);
         assert_eq!(
-            req.secret_handle.as_ref().map(|s| s.as_str()),
+            req.secret_handle.as_ref().map(SecretHandleId::as_str),
             Some("mcp-bearer-token")
         );
     }
@@ -665,13 +673,13 @@ async fn test_6_manifest_validates_and_ambient_confinement_escalation_is_rejecte
         manifest.interfaces[0]
             .capabilities
             .iter()
-            .any(|c| matches!(c, CapabilitySpec::ProcessSpawn { .. }))
+            .any(|capability| matches!(capability, CapabilitySpec::ProcessSpawn { .. }))
     );
     assert!(
         manifest.interfaces[0]
             .capabilities
             .iter()
-            .any(|c| matches!(c, CapabilitySpec::Delegate { .. }))
+            .any(|capability| matches!(capability, CapabilitySpec::Delegate { .. }))
     );
 
     // Attempting to spawn with allow_network = true when principal lacks network_connect MUST fail closed!

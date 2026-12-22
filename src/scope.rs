@@ -49,7 +49,7 @@ fn validate_mcp_segment(field: &str, value: &str) -> Result<(), McpError> {
     }
     if !value
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
         return Err(McpError::InvalidDescriptor(format!(
             "{field} `{value}` contains invalid characters (allowed: [A-Za-z0-9._-])"
@@ -147,6 +147,10 @@ impl McpServerPrincipal {
         if self.is_revoked() {
             drop(children);
             if let Some(mut child) = child_slot.lock().await.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort kill: the caller gets Revoked either way and ConfinedChild::drop retries the kill"
+                )]
                 let _ = child.kill_tree().await;
             }
             return Err(McpError::Revoked {
@@ -172,8 +176,8 @@ impl McpServerPrincipal {
         for slot in slots {
             let child_opt = slot.lock().await.take();
             if let Some(mut child) = child_opt {
-                let status = child.kill_tree().await.map_err(|e| {
-                    McpError::Io(format!("kill_tree failed during revocation: {e}"))
+                let status = child.kill_tree().await.map_err(|error| {
+                    McpError::Io(format!("kill_tree failed during revocation: {error}"))
                 })?;
                 statuses.push(status);
             }

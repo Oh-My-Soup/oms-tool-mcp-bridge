@@ -4,12 +4,13 @@
 //! so it runs cleanly inside `oms-confinement` (Landlock zero-FS + seccomp-BPF).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::io::{self, BufRead, Write};
 
 use serde_json::{Value, json};
 
-fn handle_request(msg: Value) -> Option<Value> {
+fn handle_request(msg: &Value) -> Option<Value> {
     let method = msg.get("method")?.as_str()?;
     let id = msg.get("id").cloned();
 
@@ -91,9 +92,9 @@ fn handle_request(msg: Value) -> Option<Value> {
                     })
                 }
                 "add" => {
-                    let a = args.get("a").and_then(Value::as_i64).unwrap_or(0);
-                    let b = args.get("b").and_then(Value::as_i64).unwrap_or(0);
-                    let sum = a.saturating_add(b);
+                    let lhs = args.get("a").and_then(Value::as_i64).unwrap_or(0);
+                    let rhs = args.get("b").and_then(Value::as_i64).unwrap_or(0);
+                    let sum = lhs.saturating_add(rhs);
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -151,7 +152,7 @@ fn main() {
             let _ = out.flush();
             continue;
         };
-        if let Some(resp) = handle_request(msg) {
+        if let Some(resp) = handle_request(&msg) {
             if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
                 break;
             }

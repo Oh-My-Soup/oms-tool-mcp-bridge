@@ -168,7 +168,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         let available = reader
             .fill_buf()
             .await
-            .map_err(|e| McpError::Io(format!("failed reading MCP stdout: {e}")))?;
+            .map_err(|error| McpError::Io(format!("failed reading MCP stdout: {error}")))?;
         if available.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
@@ -176,32 +176,35 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             break;
         }
 
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+        if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
             let chunk_len = pos + 1;
             if buf.len().saturating_add(chunk_len) > max_bytes {
                 reader.consume(chunk_len);
                 return Err(McpError::LineTooLong { max_bytes });
             }
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "`pos` was returned by `position` on `available`"
+            )]
             buf.extend_from_slice(&available[..pos]);
             reader.consume(chunk_len);
             if buf.last() == Some(&b'\r') {
                 buf.pop();
             }
             break;
-        } else {
-            let chunk_len = available.len();
-            if buf.len().saturating_add(chunk_len) > max_bytes {
-                reader.consume(chunk_len);
-                return Err(McpError::LineTooLong { max_bytes });
-            }
-            buf.extend_from_slice(available);
-            reader.consume(chunk_len);
         }
+        let chunk_len = available.len();
+        if buf.len().saturating_add(chunk_len) > max_bytes {
+            reader.consume(chunk_len);
+            return Err(McpError::LineTooLong { max_bytes });
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
     }
 
     String::from_utf8(buf)
         .map(Some)
-        .map_err(|e| McpError::Protocol(format!("MCP server emitted non-UTF-8 line: {e}")))
+        .map_err(|error| McpError::Protocol(format!("MCP server emitted non-UTF-8 line: {error}")))
 }
 
 struct StdioTransport {
@@ -276,6 +279,10 @@ impl StdioMcpClient {
                 Ok(client)
             }
             Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; the initialize error is the one to report"
+                )]
                 let _ = client.kill_child().await;
                 Err(err)
             }
@@ -291,10 +298,9 @@ impl StdioMcpClient {
     pub async fn kill_child(&self) -> Result<(), McpError> {
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
-            child
-                .kill_tree()
-                .await
-                .map_err(|e| McpError::Io(format!("failed to kill confined MCP server: {e}")))?;
+            child.kill_tree().await.map_err(|error| {
+                McpError::Io(format!("failed to kill confined MCP server: {error}"))
+            })?;
         }
         Ok(())
     }
@@ -315,6 +321,10 @@ impl StdioMcpClient {
         Ok(info)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
+    )]
     async fn rpc_notify(&self, method: &str, params: serde_json::Value) -> Result<(), McpError> {
         self.principal.check_active()?;
         let payload = serde_json::json!({
@@ -322,8 +332,9 @@ impl StdioMcpClient {
             "method": method,
             "params": params,
         });
-        let mut line = serde_json::to_string(&payload)
-            .map_err(|e| McpError::Protocol(format!("failed serializing notification: {e}")))?;
+        let mut line = serde_json::to_string(&payload).map_err(|error| {
+            McpError::Protocol(format!("failed serializing notification: {error}"))
+        })?;
         line.push('\n');
 
         let mut transport = self.transport.lock().await;
@@ -332,12 +343,12 @@ impl StdioMcpClient {
                 .stdin
                 .write_all(line.as_bytes())
                 .await
-                .map_err(|e| McpError::Io(format!("write notification failed: {e}")))?;
+                .map_err(|error| McpError::Io(format!("write notification failed: {error}")))?;
             transport
                 .stdin
                 .flush()
                 .await
-                .map_err(|e| McpError::Io(format!("flush notification failed: {e}")))
+                .map_err(|error| McpError::Io(format!("flush notification failed: {error}")))
         })
         .await
         .map_err(|_| McpError::Timeout {
@@ -347,6 +358,10 @@ impl StdioMcpClient {
         Ok(())
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
+    )]
     async fn rpc_request(
         &self,
         method: &str,
@@ -361,7 +376,7 @@ impl StdioMcpClient {
             "params": params,
         });
         let mut line = serde_json::to_string(&request)
-            .map_err(|e| McpError::Protocol(format!("failed serializing request: {e}")))?;
+            .map_err(|error| McpError::Protocol(format!("failed serializing request: {error}")))?;
         line.push('\n');
 
         let max_line_bytes = self.config.max_line_bytes;
@@ -373,12 +388,12 @@ impl StdioMcpClient {
                 .stdin
                 .write_all(line.as_bytes())
                 .await
-                .map_err(|e| McpError::Io(format!("write request failed: {e}")))?;
+                .map_err(|error| McpError::Io(format!("write request failed: {error}")))?;
             transport
                 .stdin
                 .flush()
                 .await
-                .map_err(|e| McpError::Io(format!("flush request failed: {e}")))?;
+                .map_err(|error| McpError::Io(format!("flush request failed: {error}")))?;
 
             loop {
                 self.principal.check_active()?;
@@ -392,8 +407,8 @@ impl StdioMcpClient {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let msg: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-                    McpError::Protocol(format!("invalid JSON-RPC response from server: {e}"))
+                let msg: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| {
+                    McpError::Protocol(format!("invalid JSON-RPC response from server: {error}"))
                 })?;
 
                 // Ignore asynchronous server notifications (no `id` field).
@@ -405,7 +420,7 @@ impl StdioMcpClient {
                         "mismatched JSON-RPC response id: expected {id}, got {resp_id}"
                     )));
                 }
-                return extract_jsonrpc_result(msg);
+                return extract_jsonrpc_result(&msg);
             }
         })
         .await
@@ -447,7 +462,7 @@ impl McpTransportClient for StdioMcpClient {
                 }),
             )
             .await?;
-        parse_call_result(result)
+        Ok(parse_call_result(result))
     }
 }
 
@@ -488,7 +503,10 @@ pub struct StreamableHttpMcpClient {
 impl StreamableHttpMcpClient {
     /// Connect to a remote Streamable HTTP MCP server exclusively via `broker` with
     /// [`RedirectPolicy::DenyAll`] and complete MCP `initialize` -> `notifications/initialized`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public constructor signature that callers depend on"
+    )]
     pub async fn connect(
         principal: Arc<McpServerPrincipal>,
         endpoint_url: impl Into<String>,
@@ -543,10 +561,15 @@ impl StreamableHttpMcpClient {
         Ok(client)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
+    )]
     async fn send_broker_post(&self, payload: &serde_json::Value) -> Result<Vec<u8>, McpError> {
         self.principal.check_active()?;
-        let body = serde_json::to_vec(payload)
-            .map_err(|e| McpError::Protocol(format!("failed serializing HTTP MCP body: {e}")))?;
+        let body = serde_json::to_vec(payload).map_err(|error| {
+            McpError::Protocol(format!("failed serializing HTTP MCP body: {error}"))
+        })?;
 
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -575,7 +598,7 @@ impl StreamableHttpMcpClient {
             .broker
             .execute_http(req)
             .await
-            .map_err(|e| McpError::HttpBroker(e.to_string()))?;
+            .map_err(|error| McpError::HttpBroker(error.to_string()))?;
 
         if let Some(sid) = resp
             .headers
@@ -626,14 +649,15 @@ impl StreamableHttpMcpClient {
             "params": params,
         });
         let bytes = self.send_broker_post(&payload).await?;
-        let msg: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| McpError::Protocol(format!("invalid HTTP JSON-RPC response: {e}")))?;
+        let msg: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            McpError::Protocol(format!("invalid HTTP JSON-RPC response: {error}"))
+        })?;
         if msg.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
             return Err(McpError::Protocol(format!(
                 "mismatched HTTP JSON-RPC id for `{method}`"
             )));
         }
-        extract_jsonrpc_result(msg)
+        extract_jsonrpc_result(&msg)
     }
 }
 
@@ -666,7 +690,7 @@ impl McpTransportClient for StreamableHttpMcpClient {
                 }),
             )
             .await?;
-        parse_call_result(result)
+        Ok(parse_call_result(result))
     }
 }
 
@@ -815,7 +839,7 @@ impl Tool for McpBridgedTool {
 // JSON-RPC 2.0 Response Parsing Helpers
 // ============================================================================
 
-fn extract_jsonrpc_result(msg: serde_json::Value) -> Result<serde_json::Value, McpError> {
+fn extract_jsonrpc_result(msg: &serde_json::Value) -> Result<serde_json::Value, McpError> {
     if msg.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
         return Err(McpError::Protocol(
             "missing or invalid jsonrpc=\"2.0\" header".to_owned(),
@@ -851,12 +875,12 @@ fn parse_server_info(result: &serde_json::Value) -> McpServerInfo {
         .to_owned();
     let info_obj = result.get("serverInfo");
     let name = info_obj
-        .and_then(|v| v.get("name"))
+        .and_then(|object| object.get("name"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown-mcp-server")
         .to_owned();
     let version = info_obj
-        .and_then(|v| v.get("version"))
+        .and_then(|object| object.get("version"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("0.0.0")
         .to_owned();
@@ -872,10 +896,10 @@ fn parse_tool_list(result: &serde_json::Value) -> Result<Vec<McpToolInfo>, McpEr
         McpError::Protocol("MCP tools/list result missing `tools` array".to_owned())
     })?;
     serde_json::from_value(tools_val.clone())
-        .map_err(|e| McpError::Protocol(format!("invalid MCP tools/list entry: {e}")))
+        .map_err(|error| McpError::Protocol(format!("invalid MCP tools/list entry: {error}")))
 }
 
-fn parse_call_result(result: serde_json::Value) -> Result<McpCallResult, McpError> {
+fn parse_call_result(result: serde_json::Value) -> McpCallResult {
     let is_error = result
         .get("isError")
         .and_then(serde_json::Value::as_bool)
@@ -901,9 +925,9 @@ fn parse_call_result(result: serde_json::Value) -> Result<McpCallResult, McpErro
             }
         }
     }
-    Ok(McpCallResult {
+    McpCallResult {
         content,
         is_error,
         raw_json: result,
-    })
+    }
 }
