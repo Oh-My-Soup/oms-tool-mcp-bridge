@@ -21,7 +21,7 @@ use super::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
     },
-    response::{extract_jsonrpc_result, parse_call_result, parse_server_info, parse_tool_list},
+    response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
 
@@ -358,10 +358,7 @@ impl McpTransportClient for StdioMcpClient {
     }
 
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
-        let result = self
-            .rpc_request("tools/list", serde_json::json!({}))
-            .await?;
-        parse_tool_list(&result)
+        list_all_tools(|params| self.rpc_request("tools/list", params)).await
     }
 
     async fn call_tool(

@@ -20,7 +20,7 @@ use super::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
     },
-    response::{extract_jsonrpc_result, parse_call_result, parse_server_info, parse_tool_list},
+    response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
 
@@ -132,7 +132,8 @@ impl StreamableHttpMcpClient {
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
         headers.insert("accept".to_owned(), "application/json".to_owned());
-        if let Some(sid) = self.mcp_session_id.lock().await.clone() {
+        let session_id = self.mcp_session_id.lock().await.clone();
+        if let Some(sid) = session_id {
             headers.insert("mcp-session-id".to_owned(), sid);
         }
 
@@ -231,8 +232,7 @@ impl McpTransportClient for StreamableHttpMcpClient {
     }
 
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
-        let result = self.post_rpc("tools/list", serde_json::json!({})).await?;
-        parse_tool_list(&result)
+        list_all_tools(|params| self.post_rpc("tools/list", params)).await
     }
 
     async fn call_tool(
