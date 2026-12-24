@@ -5,7 +5,11 @@ edition = "2021"
 rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/Oh-My-Soup/oms-tool-mcp-bridge"
-description = "Model Context Protocol (MCP) client library that bridges server tools into OMS"
+description = "Confined MCP client library and standalone RPC tool binary for OMS"
+
+[[bin]]
+name = "oms-tool-mcp-bridge"
+path = "src/main.rs"
 
 [[bin]]
 name = "oms_mock_mcp_server"
@@ -13,9 +17,12 @@ path = "src/bin/oms_mock_mcp_server.rs"
 
 [dependencies]
 async-trait = "0.1"
+base64 = "0.22"
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
 serde = { version = "1", features = ["derive"] }
@@ -31,9 +38,11 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ] }
+url = "2"
 
 [dev-dependencies]
 semver = "1"
+tempfile = "3"
 
 [lints.rust]
 unreachable_pub = "warn"

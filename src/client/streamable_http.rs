@@ -1,4 +1,7 @@
-//! MCP client over streamable HTTP, with every request sent through the credential broker.
+//! MCP client over Streamable HTTP (`application/json` and `text/event-stream` SSE chunks),
+//! with every request sent strictly through the credential broker with `RedirectPolicy::DenyAll`,
+//! `Mcp-Session-Id` tracking, bounded auto-reconnect, `roots/list` scoping, and lifecycle
+//! notification routing.
 
 use std::{
     collections::BTreeMap,
@@ -12,19 +15,28 @@ use async_trait::async_trait;
 use oms_contracts::{
     CapabilityEpoch, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy, SecretHandleId,
 };
-use oms_sdk::HttpCredentialBroker;
-use tokio::sync::Mutex;
+use oms_provider_support::sse::{MAX_SSE_BODY_BYTES, is_sse_response};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, ProgressReporter};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast};
 
 use super::{
+    notifications::{
+        McpNotificationHub, McpProgressBridge, McpProgressToken, McpServerNotification,
+        attach_progress_token,
+    },
     protocol::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
     },
     response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
+    roots::{answer_server_request, client_initialize_capabilities},
+    sse_framing::{BoundedSseDecoder, find_header_case_insensitive, parse_sse_jsonrpc_messages},
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
 
-/// Fencing epochs supplied with every [`HttpBrokerRequest`] on [`StreamableHttpMcpClient`].
+/// Fencing epochs supplied with every [`HttpBrokerRequest`] on [`StreamableHttpMcpClient`] and
+/// [`LegacySseMcpClient`](super::LegacySseMcpClient).
 #[derive(Debug, Clone, Copy)]
 pub struct HttpBrokerEpochs {
     pub lease_epoch: LeaseEpoch,
@@ -44,6 +56,12 @@ impl Default for HttpBrokerEpochs {
 
 /// Streamable HTTP MCP JSON-RPC 2.0 client routed strictly through
 /// [`oms_sdk::HttpCredentialBroker`] with [`RedirectPolicy::DenyAll`] (RFC-0001 §4.3, B5).
+///
+/// Supports both `application/json` and chunked `text/event-stream` SSE responses via the
+/// bounded [`oms_provider_support::sse`] decoder, tracks `Mcp-Session-Id` across requests,
+/// forwards bounded `notifications/progress` updates, emits `notifications/tools/list_changed`,
+/// answers `roots/list` strictly from authorized workspace roots, and performs bounded
+/// auto-reconnect on stale sessions (HTTP `404`).
 pub struct StreamableHttpMcpClient {
     principal: Arc<McpServerPrincipal>,
     endpoint_url: String,
@@ -55,7 +73,17 @@ pub struct StreamableHttpMcpClient {
     config: McpClientConfig,
     server_info: McpServerInfo,
     mcp_session_id: Mutex<Option<String>>,
+    negotiated_protocol_version: Mutex<Option<String>>,
     next_id: AtomicU64,
+    notifications: Arc<McpNotificationHub>,
+    reconnect_count: AtomicU64,
+    reconnect_lock: Mutex<()>,
+}
+
+enum PostOutcome {
+    Value(Value),
+    StaleSession(String),
+    TransientStatus { status: u16, detail: String },
 }
 
 impl StreamableHttpMcpClient {
@@ -99,31 +127,63 @@ impl StreamableHttpMcpClient {
                 protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             },
             mcp_session_id: Mutex::new(None),
+            negotiated_protocol_version: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            notifications: Arc::new(McpNotificationHub::new()),
+            reconnect_count: AtomicU64::new(0),
+            reconnect_lock: Mutex::new(()),
         };
 
-        let params = serde_json::json!({
+        let info = client.perform_initialize().await?;
+        client.server_info = info;
+        Ok(client)
+    }
+
+    /// Current tracked `Mcp-Session-Id` header value, if assigned by the server.
+    pub async fn session_id(&self) -> Option<String> {
+        self.mcp_session_id.lock().await.clone()
+    }
+
+    /// Number of successful bounded reconnects performed by this client.
+    pub fn reconnect_count(&self) -> u64 {
+        self.reconnect_count.load(Ordering::SeqCst)
+    }
+
+    async fn perform_initialize(&self) -> Result<McpServerInfo, McpError> {
+        let capabilities = client_initialize_capabilities(
+            &self.config.authorized_roots,
+            self.principal.granted_caps.flags.fs_read,
+        );
+        let params = json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {},
+            "capabilities": capabilities,
             "clientInfo": {
-                "name": client.config.client_name,
-                "version": client.config.client_version,
+                "name": self.config.client_name,
+                "version": self.config.client_version,
             }
         });
-        let init_result = client.post_rpc("initialize", params).await?;
-        client.server_info = parse_server_info(&init_result);
-        client
-            .post_notification("notifications/initialized", serde_json::json!({}))
+        let init_result = match self.post_rpc_once("initialize", params, None).await? {
+            PostOutcome::Value(val) => val,
+            PostOutcome::StaleSession(msg) => return Err(McpError::HttpBroker(msg)),
+            PostOutcome::TransientStatus { detail, .. } => {
+                return Err(McpError::HttpBroker(detail));
+            }
+        };
+        let info = parse_server_info(&init_result);
+        *self.negotiated_protocol_version.lock().await = Some(info.protocol_version.clone());
+        self.post_notification("notifications/initialized", json!({}))
             .await?;
-
-        Ok(client)
+        Ok(info)
     }
 
     #[expect(
         clippy::cast_possible_truncation,
         reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
     )]
-    async fn send_broker_post(&self, payload: &serde_json::Value) -> Result<Vec<u8>, McpError> {
+    async fn build_post_request(
+        &self,
+        payload: &Value,
+    ) -> Result<(HttpBrokerRequest, Option<String>), McpError> {
         self.principal.check_active()?;
         let body = serde_json::to_vec(payload).map_err(|error| {
             McpError::Protocol(format!("failed serializing HTTP MCP body: {error}"))
@@ -131,10 +191,16 @@ impl StreamableHttpMcpClient {
 
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
-        headers.insert("accept".to_owned(), "application/json".to_owned());
-        let session_id = self.mcp_session_id.lock().await.clone();
-        if let Some(sid) = session_id {
-            headers.insert("mcp-session-id".to_owned(), sid);
+        headers.insert(
+            "accept".to_owned(),
+            "application/json, text/event-stream".to_owned(),
+        );
+        let sent_session = self.mcp_session_id.lock().await.clone();
+        if let Some(sid) = &sent_session {
+            headers.insert("mcp-session-id".to_owned(), sid.clone());
+        }
+        if let Some(version) = self.negotiated_protocol_version.lock().await.clone() {
+            headers.insert("mcp-protocol-version".to_owned(), version);
         }
 
         let req = HttpBrokerRequest {
@@ -153,71 +219,386 @@ impl StreamableHttpMcpClient {
             policy_epoch: self.epochs.policy_epoch,
             capability_epoch: self.epochs.capability_epoch,
         };
+        Ok((req, sent_session))
+    }
 
+    async fn capture_session_id(&self, headers: &BTreeMap<String, String>) {
+        if let Some(sid) = find_header_case_insensitive(headers, "mcp-session-id") {
+            if !sid.is_empty() {
+                *self.mcp_session_id.lock().await = Some(sid.to_owned());
+            }
+        }
+    }
+
+    async fn post_notification(&self, method: &str, params: Value) -> Result<(), McpError> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let (req, _) = self.build_post_request(&payload).await?;
         let resp = self
             .broker
-            .execute_http(req)
+            .execute_http_stream(req)
             .await
             .map_err(McpError::HttpRequest)?;
-
-        if let Some(sid) = resp
-            .headers
-            .get("mcp-session-id")
-            .or_else(|| resp.headers.get("Mcp-Session-Id"))
-        {
-            *self.mcp_session_id.lock().await = Some(sid.clone());
-        }
-
+        self.capture_session_id(&resp.headers).await;
         if !(200..300).contains(&resp.status) {
             return Err(McpError::HttpBroker(format!(
                 "MCP HTTP endpoint returned status {}",
                 resp.status
             )));
         }
-        if resp.body.len() > self.config.max_line_bytes {
-            return Err(McpError::LineTooLong {
-                max_bytes: self.config.max_line_bytes,
-            });
-        }
-        Ok(resp.body)
-    }
-
-    async fn post_notification(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<(), McpError> {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let _ = self.send_broker_post(&payload).await?;
         Ok(())
     }
 
-    async fn post_rpc(
+    async fn post_server_reply_best_effort(&self, reply: &Value) {
+        if let Ok((req, _)) = self.build_post_request(reply).await {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort reply to an inbound MCP server request over Streamable HTTP"
+            )]
+            let _ = self.broker.execute_http(req).await;
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
+    )]
+    async fn post_rpc_once(
         &self,
         method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, McpError> {
+        params: Value,
+        progress: Option<ProgressReporter>,
+    ) -> Result<PostOutcome, McpError> {
+        let timeout = self.config.request_timeout;
+        tokio::time::timeout(timeout, self.post_rpc_once_inner(method, params, progress))
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(McpError::Timeout {
+                    method: method.to_owned(),
+                    timeout_ms: timeout.as_millis() as u64,
+                })
+            })
+    }
+
+    async fn post_rpc_once_inner(
+        &self,
+        method: &str,
+        params: Value,
+        progress: Option<ProgressReporter>,
+    ) -> Result<PostOutcome, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let payload = serde_json::json!({
+        let mut progress_bridge = progress.map(|reporter| {
+            McpProgressBridge::new(
+                McpProgressToken::Number(id),
+                reporter,
+                self.config.max_progress_updates,
+            )
+        });
+        let outgoing_params = match &progress_bridge {
+            Some(bridge) => attach_progress_token(params, bridge.token()),
+            None => params,
+        };
+        let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
-            "params": params,
+            "params": outgoing_params,
         });
-        let bytes = self.send_broker_post(&payload).await?;
-        let msg: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        let (req, sent_session) = self.build_post_request(&payload).await?;
+        let mut resp = self
+            .broker
+            .execute_http_stream(req)
+            .await
+            .map_err(McpError::HttpRequest)?;
+
+        self.capture_session_id(&resp.headers).await;
+
+        if resp.status == 404 && sent_session.is_some() {
+            return Ok(PostOutcome::StaleSession(
+                "MCP HTTP endpoint returned status 404 for expired Mcp-Session-Id".to_owned(),
+            ));
+        }
+        if matches!(resp.status, 502 | 503) {
+            return Ok(PostOutcome::TransientStatus {
+                status: resp.status,
+                detail: format!("MCP HTTP endpoint returned status {}", resp.status),
+            });
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(McpError::HttpBroker(format!(
+                "MCP HTTP endpoint returned status {}",
+                resp.status
+            )));
+        }
+
+        // Determine whether the response is SSE vs JSON using `oms_provider_support::sse`.
+        let header_says_sse = is_sse_response(&resp.headers, b"{}");
+        let header_says_json = !is_sse_response(&resp.headers, b":");
+
+        let (is_sse, first_chunk) = if header_says_sse {
+            (true, None)
+        } else if header_says_json {
+            (false, None)
+        } else {
+            let chunk = resp
+                .chunks
+                .recv()
+                .await
+                .transpose()
+                .map_err(McpError::HttpRequest)?;
+            let sniff = chunk.as_deref().unwrap_or_default();
+            (is_sse_response(&resp.headers, sniff), chunk)
+        };
+
+        let result = if is_sse {
+            self.read_sse_rpc_response(method, id, resp, first_chunk, progress_bridge.as_mut())
+                .await?
+        } else {
+            self.read_json_rpc_response(method, id, resp, first_chunk)
+                .await?
+        };
+        Ok(PostOutcome::Value(result))
+    }
+
+    async fn read_json_rpc_response(
+        &self,
+        method: &str,
+        expected_id: u64,
+        mut resp: HttpBrokerStreamResponse,
+        first_chunk: Option<Vec<u8>>,
+    ) -> Result<Value, McpError> {
+        let mut body = Vec::new();
+        if let Some(chunk) = first_chunk {
+            if chunk.len() > self.config.max_line_bytes {
+                return Err(McpError::LineTooLong {
+                    max_bytes: self.config.max_line_bytes,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        while let Some(chunk) = resp
+            .chunks
+            .recv()
+            .await
+            .transpose()
+            .map_err(McpError::HttpRequest)?
+        {
+            if body.len().saturating_add(chunk.len()) > self.config.max_line_bytes {
+                return Err(McpError::LineTooLong {
+                    max_bytes: self.config.max_line_bytes,
+                });
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let msg: Value = serde_json::from_slice(&body).map_err(|error| {
             McpError::Protocol(format!("invalid HTTP JSON-RPC response: {error}"))
         })?;
-        if msg.get("id").and_then(serde_json::Value::as_u64) != Some(id) {
+        if msg.get("id").and_then(Value::as_u64) != Some(expected_id) {
             return Err(McpError::Protocol(format!(
                 "mismatched HTTP JSON-RPC id for `{method}`"
             )));
         }
         extract_jsonrpc_result(&msg)
+    }
+
+    async fn read_sse_rpc_response(
+        &self,
+        method: &str,
+        expected_id: u64,
+        mut resp: HttpBrokerStreamResponse,
+        first_chunk: Option<Vec<u8>>,
+        mut progress_bridge: Option<&mut McpProgressBridge>,
+    ) -> Result<Value, McpError> {
+        let mut decoder =
+            BoundedSseDecoder::new(self.config.max_line_bytes, Some(MAX_SSE_BODY_BYTES));
+
+        if let Some(chunk) = first_chunk {
+            decoder.push(&chunk)?;
+            if let Some(result) = self
+                .drain_sse_frames(&mut decoder, expected_id, progress_bridge.as_deref_mut())
+                .await?
+            {
+                return Ok(result);
+            }
+        }
+
+        while let Some(chunk) = resp
+            .chunks
+            .recv()
+            .await
+            .transpose()
+            .map_err(McpError::HttpRequest)?
+        {
+            self.principal.check_active()?;
+            decoder.push(&chunk)?;
+            if let Some(result) = self
+                .drain_sse_frames(&mut decoder, expected_id, progress_bridge.as_deref_mut())
+                .await?
+            {
+                return Ok(result);
+            }
+        }
+
+        if let Some(frame) = decoder.finish()? {
+            if let Some(result) = self
+                .process_sse_data(&frame.data, expected_id, progress_bridge)
+                .await?
+            {
+                return Ok(result);
+            }
+        }
+
+        Err(McpError::TransportClosed(format!(
+            "MCP Streamable HTTP SSE stream ended without a response for `{method}` (id={expected_id})"
+        )))
+    }
+
+    async fn drain_sse_frames(
+        &self,
+        decoder: &mut BoundedSseDecoder,
+        expected_id: u64,
+        mut progress_bridge: Option<&mut McpProgressBridge>,
+    ) -> Result<Option<Value>, McpError> {
+        while let Some(frame) = decoder.next_frame()? {
+            if let Some(result) = self
+                .process_sse_data(&frame.data, expected_id, progress_bridge.as_deref_mut())
+                .await?
+            {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn process_sse_data(
+        &self,
+        data: &str,
+        expected_id: u64,
+        mut progress_bridge: Option<&mut McpProgressBridge>,
+    ) -> Result<Option<Value>, McpError> {
+        let messages = parse_sse_jsonrpc_messages(data)?;
+        let mut matched_result = None;
+        for msg in messages {
+            if let Some(notif_method) = msg.get("method") {
+                if let Some(server_id) = msg.get("id") {
+                    let reply = answer_server_request(
+                        server_id,
+                        notif_method,
+                        Some(&self.config.authorized_roots),
+                        self.principal.granted_caps.flags.fs_read,
+                    );
+                    self.post_server_reply_best_effort(&reply).await;
+                } else if let Some(method_str) = notif_method.as_str() {
+                    let notif_params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                    if let Some(bridge) = progress_bridge.as_deref_mut() {
+                        bridge.handle_notification(method_str, &notif_params).await;
+                    }
+                    self.notifications.emit(method_str, notif_params);
+                }
+                continue;
+            }
+            if matched_result.is_none()
+                && msg.get("id").and_then(Value::as_u64) == Some(expected_id)
+            {
+                matched_result = Some(extract_jsonrpc_result(&msg)?);
+            }
+        }
+        Ok(matched_result)
+    }
+
+    async fn reinitialize_with_backoff(&self) -> Result<(), McpError> {
+        let _guard = self.reconnect_lock.lock().await;
+        self.principal.check_active()?;
+        let max_attempts = self.config.reconnect_policy.effective_max_attempts();
+        if max_attempts == 0 {
+            return Err(McpError::TransportClosed(
+                "MCP Streamable HTTP reconnect is disabled".to_owned(),
+            ));
+        }
+
+        let mut last_error =
+            McpError::TransportClosed("MCP Streamable HTTP reconnect failed".to_owned());
+        for attempt in 1..=max_attempts {
+            self.principal.check_active()?;
+            let delay = self.config.reconnect_policy.delay_for_attempt(attempt);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.principal.check_active()?;
+
+            *self.mcp_session_id.lock().await = None;
+            *self.negotiated_protocol_version.lock().await = None;
+            match self.perform_initialize().await {
+                Ok(_info) => {
+                    self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+                    return Ok(());
+                }
+                Err(err @ McpError::Revoked { .. }) => return Err(err),
+                Err(err) => last_error = err,
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn post_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        progress: Option<ProgressReporter>,
+        idempotent: bool,
+    ) -> Result<Value, McpError> {
+        match self
+            .post_rpc_once(method, params.clone(), progress.clone())
+            .await
+        {
+            Ok(PostOutcome::Value(val)) => Ok(val),
+            Ok(PostOutcome::StaleSession(msg)) => {
+                // HTTP 404 with a sent `Mcp-Session-Id` proves the server rejected the stale
+                // session before executing the request: re-initialize and retry once!
+                if self.config.reconnect_policy.effective_max_attempts() == 0 {
+                    return Err(McpError::HttpBroker(msg));
+                }
+                self.reinitialize_with_backoff().await?;
+                match self.post_rpc_once(method, params, progress).await? {
+                    PostOutcome::Value(val) => Ok(val),
+                    PostOutcome::StaleSession(err)
+                    | PostOutcome::TransientStatus { detail: err, .. } => {
+                        Err(McpError::HttpBroker(err))
+                    }
+                }
+            }
+            Ok(PostOutcome::TransientStatus { status, detail }) => {
+                if !idempotent || self.config.reconnect_policy.effective_max_attempts() == 0 {
+                    return Err(McpError::HttpBroker(format!("{detail} (status {status})")));
+                }
+                self.reinitialize_with_backoff().await?;
+                match self.post_rpc_once(method, params, progress).await? {
+                    PostOutcome::Value(val) => Ok(val),
+                    PostOutcome::StaleSession(err)
+                    | PostOutcome::TransientStatus { detail: err, .. } => {
+                        Err(McpError::HttpBroker(err))
+                    }
+                }
+            }
+            Err(err @ McpError::TransportClosed(_)) if idempotent => {
+                if self.config.reconnect_policy.effective_max_attempts() == 0 {
+                    return Err(err);
+                }
+                self.reinitialize_with_backoff().await?;
+                match self.post_rpc_once(method, params, progress).await? {
+                    PostOutcome::Value(val) => Ok(val),
+                    PostOutcome::StaleSession(msg)
+                    | PostOutcome::TransientStatus { detail: msg, .. } => {
+                        Err(McpError::HttpBroker(msg))
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -232,23 +613,42 @@ impl McpTransportClient for StreamableHttpMcpClient {
     }
 
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
-        list_all_tools(|params| self.post_rpc("tools/list", params)).await
+        list_all_tools(|params| self.post_rpc("tools/list", params, None, true)).await
     }
 
-    async fn call_tool(
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<McpCallResult, McpError> {
+        self.call_tool_with_progress(name, arguments, None).await
+    }
+
+    async fn call_tool_with_progress(
         &self,
         name: &str,
-        arguments: serde_json::Value,
+        arguments: Value,
+        progress: Option<ProgressReporter>,
     ) -> Result<McpCallResult, McpError> {
         let result = self
             .post_rpc(
                 "tools/call",
-                serde_json::json!({
+                json!({
                     "name": name,
                     "arguments": arguments,
                 }),
+                progress,
+                false,
             )
             .await?;
-        Ok(parse_call_result(result))
+        Ok(parse_call_result(result, self.config.max_media_bytes))
+    }
+
+    fn tools_list_revision(&self) -> u64 {
+        self.notifications.tools_list_revision()
+    }
+
+    fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {
+        Some(self.notifications.subscribe())
+    }
+
+    async fn reconnect(&self) -> Result<(), McpError> {
+        self.reinitialize_with_backoff().await
     }
 }

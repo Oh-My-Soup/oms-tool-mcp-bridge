@@ -1,23 +1,34 @@
-//! MCP client over the stdin and stdout of a confined server process.
+//! MCP client over the stdin and stdout of a confined server process, with bounded
+//! auto-reconnect, `roots/list` scoping, and lifecycle notification routing.
 
-use std::{ffi::OsStr, sync::Arc};
+use std::{
+    ffi::{OsStr, OsString},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+};
 
 use async_trait::async_trait;
 use oms_confinement::{
     ChildSlot, ConfinementPolicy, StdioConfig, StdioMode, spawn_confined_with_stdio,
 };
+use oms_sdk::ProgressReporter;
+use serde_json::Value;
 use tokio::{
     process::{ChildStdin, ChildStdout},
-    sync::Mutex,
+    sync::{Mutex, broadcast},
 };
 
 use super::{
-    json_rpc_pipe::JsonRpcPipe,
+    json_rpc_pipe::{JsonRpcPipe, PipeRequestError},
+    notifications::{McpNotificationHub, McpServerNotification},
     protocol::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
     },
     response::{list_all_tools, parse_call_result, parse_server_info},
+    roots::client_initialize_capabilities,
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
 
@@ -78,20 +89,27 @@ type StdioPipe = JsonRpcPipe<ChildStdin, ChildStdout>;
 
 /// Confined NDJSON JSON-RPC 2.0 MCP client over stdin/stdout.
 ///
-/// Spawns the child server strictly through [`oms_confinement::spawn_confined`] with
-/// zero ambient bridge permissions and attaches the child to
-/// [`McpServerPrincipal`] so parent revocation immediately kills the child process tree.
+/// Spawns the child server strictly through [`oms_confinement::spawn_confined_with_stdio`] with
+/// zero ambient bridge permissions and attaches the child to [`McpServerPrincipal`] so parent
+/// revocation immediately kills the child process tree.
 pub struct StdioMcpClient {
     principal: Arc<McpServerPrincipal>,
+    policy: ConfinementPolicy,
+    args: Vec<OsString>,
     config: McpClientConfig,
     server_info: McpServerInfo,
-    child: ChildSlot,
-    pid: u32,
+    /// Current confined child handle slot (protected by `StdMutex` so `Drop` can detach cleanly).
+    child: StdMutex<ChildSlot>,
+    pid: AtomicU32,
     pipe: Mutex<StdioPipe>,
+    notifications: Arc<McpNotificationHub>,
+    disconnected: AtomicBool,
+    explicitly_killed: AtomicBool,
+    reconnect_count: AtomicU64,
 }
 
 impl StdioMcpClient {
-    /// Spawn a confined stdio MCP server via [`oms_confinement::spawn_confined`] and
+    /// Spawn a confined stdio MCP server via [`oms_confinement::spawn_confined_with_stdio`] and
     /// complete the MCP `initialize` -> `notifications/initialized` handshake.
     pub async fn spawn_confined<I, S>(
         principal: Arc<McpServerPrincipal>,
@@ -103,60 +121,62 @@ impl StdioMcpClient {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        principal.check_active()?;
-        validate_zero_ambient_confinement(&principal, &policy)?;
+        let args_owned: Vec<OsString> = args
+            .into_iter()
+            .map(|item| item.as_ref().to_os_string())
+            .collect();
+        let notifications = Arc::new(McpNotificationHub::new());
 
-        let mut child = spawn_confined_with_stdio(&policy, args, SERVER_STDIO)?;
-        let pid = child.id().unwrap_or(0);
-        let stdin = child.take_stdin().ok_or_else(|| {
-            McpError::TransportClosed("confined MCP server missing piped stdin".to_owned())
-        })?;
-        let stdout = child.take_stdout().ok_or_else(|| {
-            McpError::TransportClosed("confined MCP server missing piped stdout".to_owned())
-        })?;
+        let (child_slot, pid, mut pipe) = spawn_child_and_pipe(
+            &principal,
+            &policy,
+            &args_owned,
+            &config,
+            Arc::clone(&notifications),
+        )
+        .await?;
 
-        let child_slot = Arc::new(Mutex::new(Some(child)));
-        principal.attach_child(Arc::clone(&child_slot)).await?;
-
-        let pipe = JsonRpcPipe::new(stdin, stdout, config.max_line_bytes);
-        let mut client = Self {
-            principal,
-            config,
-            server_info: McpServerInfo {
-                name: String::new(),
-                version: String::new(),
-                protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
-            },
-            child: child_slot,
-            pid,
-            pipe: Mutex::new(pipe),
+        let init_result = initialize_pipe(&principal, &config, &mut pipe).await;
+        let server_info = match init_result {
+            Ok(info) => info,
+            Err(err) => {
+                kill_child_slot(&child_slot).await;
+                return Err(err);
+            }
         };
 
-        let init_result = client.perform_initialize().await;
-        match init_result {
-            Ok(info) => {
-                client.server_info = info;
-                Ok(client)
-            }
-            Err(err) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; the initialize error is the one to report"
-                )]
-                let _ = client.kill_child().await;
-                Err(err)
-            }
-        }
+        Ok(Self {
+            principal,
+            policy,
+            args: args_owned,
+            config,
+            server_info,
+            child: StdMutex::new(child_slot),
+            pid: AtomicU32::new(pid),
+            pipe: Mutex::new(pipe),
+            notifications,
+            disconnected: AtomicBool::new(false),
+            explicitly_killed: AtomicBool::new(false),
+            reconnect_count: AtomicU64::new(0),
+        })
     }
 
-    /// OS PID captured when the confined MCP server was spawned.
+    /// OS PID captured when the current confined MCP server process was spawned.
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.pid.load(Ordering::SeqCst)
     }
 
-    /// Immediately terminate the confined MCP child process tree.
+    /// Number of successful bounded reconnects performed by this client.
+    pub fn reconnect_count(&self) -> u64 {
+        self.reconnect_count.load(Ordering::SeqCst)
+    }
+
+    /// Immediately terminate the confined MCP child process tree and disable auto-reconnect.
     pub async fn kill_child(&self) -> Result<(), McpError> {
-        let mut guard = self.child.lock().await;
+        self.explicitly_killed.store(true, Ordering::SeqCst);
+        self.disconnected.store(true, Ordering::SeqCst);
+        let slot = self.current_child_slot();
+        let mut guard = slot.lock().await;
         if let Some(child) = guard.as_mut() {
             child.kill_tree().await.map_err(|error| {
                 McpError::Io(format!("failed to kill confined MCP server: {error}"))
@@ -166,56 +186,284 @@ impl StdioMcpClient {
         Ok(())
     }
 
-    async fn perform_initialize(&self) -> Result<McpServerInfo, McpError> {
-        let params = serde_json::json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {
-                "name": self.config.client_name,
-                "version": self.config.client_version,
+    fn current_child_slot(&self) -> ChildSlot {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn swap_child_slot(&self, next: ChildSlot) -> ChildSlot {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, next)
+    }
+
+    async fn is_child_exited(&self) -> bool {
+        let slot = self.current_child_slot();
+        let mut guard = slot.lock().await;
+        match guard.as_mut() {
+            None => true,
+            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+        }
+    }
+
+    async fn reconnect_pipe(&self, pipe_guard: &mut StdioPipe) -> Result<(), McpError> {
+        self.principal.check_active()?;
+        let max_attempts = self.config.reconnect_policy.effective_max_attempts();
+        if max_attempts == 0 {
+            return Err(McpError::TransportClosed(
+                "MCP stdio transport dropped and auto-reconnect is disabled".to_owned(),
+            ));
+        }
+
+        let mut last_error = McpError::TransportClosed("MCP stdio reconnect failed".to_owned());
+        for attempt in 1..=max_attempts {
+            self.principal.check_active()?;
+            let delay = self.config.reconnect_policy.delay_for_attempt(attempt);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-        });
-        let result = self.rpc_request("initialize", params).await?;
-        let info = parse_server_info(&result);
-        let method = "notifications/initialized";
-        self.with_pipe(method, async |pipe| {
-            pipe.notify(method, serde_json::json!({})).await
-        })
+            self.principal.check_active()?;
+
+            match self.respawn_locked(pipe_guard).await {
+                Ok(()) => return Ok(()),
+                Err(
+                    err @ (McpError::Revoked { .. }
+                    | McpError::InvalidPolicy { .. }
+                    | McpError::AuthorityAmplification { .. }
+                    | McpError::DelegationDenied { .. }),
+                ) => return Err(err),
+                Err(err) => {
+                    last_error = err;
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn respawn_locked(&self, pipe_guard: &mut StdioPipe) -> Result<(), McpError> {
+        self.principal.check_active()?;
+        let (new_slot, new_pid, mut new_pipe) = spawn_child_and_pipe(
+            &self.principal,
+            &self.policy,
+            &self.args,
+            &self.config,
+            Arc::clone(&self.notifications),
+        )
         .await?;
-        Ok(info)
+
+        if let Err(err) = initialize_pipe(&self.principal, &self.config, &mut new_pipe).await {
+            kill_child_slot(&new_slot).await;
+            return Err(err);
+        }
+
+        let old_slot = self.swap_child_slot(new_slot);
+        kill_child_slot(&old_slot).await;
+        *pipe_guard = new_pipe;
+        self.pid.store(new_pid, Ordering::SeqCst);
+        self.disconnected.store(false, Ordering::SeqCst);
+        self.explicitly_killed.store(false, Ordering::SeqCst);
+        self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn rpc_request(
         &self,
         method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, McpError> {
-        self.with_pipe(method, async |pipe| pipe.request(method, params).await)
-            .await
-    }
-
-    /// Run `exchange` within the request timeout, as the only user of the pipe.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
-    )]
-    async fn with_pipe<T>(
-        &self,
-        method: &str,
-        exchange: impl AsyncFnOnce(&mut StdioPipe) -> Result<T, McpError>,
-    ) -> Result<T, McpError> {
-        let timeout = self.config.request_timeout;
+        params: Value,
+        progress: Option<ProgressReporter>,
+        idempotent: bool,
+    ) -> Result<Value, McpError> {
         let mut pipe = self.pipe.lock().await;
-        // The authority can have been revoked while another call used the pipe.
         self.principal.check_active()?;
-        tokio::time::timeout(timeout, exchange(&mut pipe))
-            .await
-            .unwrap_or_else(|_elapsed| {
-                Err(McpError::Timeout {
-                    method: method.to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
-                })
-            })
+
+        // Detect an already-dropped child BEFORE dispatching so non-execution is guaranteed.
+        if !self.explicitly_killed.load(Ordering::SeqCst)
+            && (self.disconnected.load(Ordering::SeqCst)
+                || pipe.is_broken()
+                || self.is_child_exited().await)
+        {
+            self.reconnect_pipe(&mut pipe).await?;
+        }
+
+        let first = run_pipe_request(
+            &self.principal,
+            &self.config,
+            &mut pipe,
+            method,
+            params.clone(),
+            progress.clone(),
+        )
+        .await;
+
+        match first {
+            Ok(value) => Ok(value),
+            Err(PipeRequestError::NotSent(err)) => {
+                self.disconnected.store(true, Ordering::SeqCst);
+                if self.explicitly_killed.load(Ordering::SeqCst)
+                    || self.config.reconnect_policy.effective_max_attempts() == 0
+                {
+                    return Err(err);
+                }
+                self.reconnect_pipe(&mut pipe).await?;
+                run_pipe_request(
+                    &self.principal,
+                    &self.config,
+                    &mut pipe,
+                    method,
+                    params,
+                    progress,
+                )
+                .await
+                .map_err(PipeRequestError::into_mcp_error)
+            }
+            Err(PipeRequestError::AfterSend(err)) => {
+                let transport_dropped =
+                    matches!(err, McpError::TransportClosed(_) | McpError::Io(_));
+                if transport_dropped {
+                    self.disconnected.store(true, Ordering::SeqCst);
+                }
+                // Only idempotent reads (like `tools/list`) retry after mid-flight disconnect;
+                // non-idempotent `tools/call` preserves RFC-0001 `OutcomeUnknown` semantics!
+                if idempotent
+                    && transport_dropped
+                    && !self.explicitly_killed.load(Ordering::SeqCst)
+                    && self.config.reconnect_policy.effective_max_attempts() > 0
+                {
+                    self.reconnect_pipe(&mut pipe).await?;
+                    return run_pipe_request(
+                        &self.principal,
+                        &self.config,
+                        &mut pipe,
+                        method,
+                        params,
+                        progress,
+                    )
+                    .await
+                    .map_err(PipeRequestError::into_mcp_error);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn spawn_child_and_pipe(
+    principal: &Arc<McpServerPrincipal>,
+    policy: &ConfinementPolicy,
+    args: &[OsString],
+    config: &McpClientConfig,
+    notifications: Arc<McpNotificationHub>,
+) -> Result<(ChildSlot, u32, StdioPipe), McpError> {
+    principal.check_active()?;
+    validate_zero_ambient_confinement(principal, policy)?;
+
+    let mut child = spawn_confined_with_stdio(policy, args, SERVER_STDIO)?;
+    let pid = child.id().unwrap_or(0);
+    let stdin = child.take_stdin().ok_or_else(|| {
+        McpError::TransportClosed("confined MCP server missing piped stdin".to_owned())
+    })?;
+    let stdout = child.take_stdout().ok_or_else(|| {
+        McpError::TransportClosed("confined MCP server missing piped stdout".to_owned())
+    })?;
+
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    principal.attach_child(Arc::clone(&child_slot)).await?;
+
+    let pipe = JsonRpcPipe::with_options(
+        stdin,
+        stdout,
+        config.max_line_bytes,
+        config.authorized_roots.clone(),
+        principal.granted_caps.flags.fs_read,
+        notifications,
+    );
+    Ok((child_slot, pid, pipe))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
+)]
+async fn initialize_pipe(
+    principal: &McpServerPrincipal,
+    config: &McpClientConfig,
+    pipe: &mut StdioPipe,
+) -> Result<McpServerInfo, McpError> {
+    let capabilities = client_initialize_capabilities(
+        &config.authorized_roots,
+        principal.granted_caps.flags.fs_read,
+    );
+    let params = serde_json::json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": capabilities,
+        "clientInfo": {
+            "name": config.client_name,
+            "version": config.client_version,
+        }
+    });
+    let result = run_pipe_request(principal, config, pipe, "initialize", params, None)
+        .await
+        .map_err(PipeRequestError::into_mcp_error)?;
+    let info = parse_server_info(&result);
+
+    let timeout = config.request_timeout;
+    principal.check_active()?;
+    tokio::time::timeout(
+        timeout,
+        pipe.notify("notifications/initialized", serde_json::json!({})),
+    )
+    .await
+    .unwrap_or_else(|_elapsed| {
+        Err(McpError::Timeout {
+            method: "notifications/initialized".to_owned(),
+            timeout_ms: timeout.as_millis() as u64,
+        })
+    })?;
+    Ok(info)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
+)]
+async fn run_pipe_request(
+    principal: &McpServerPrincipal,
+    config: &McpClientConfig,
+    pipe: &mut StdioPipe,
+    method: &str,
+    params: Value,
+    progress: Option<ProgressReporter>,
+) -> Result<Value, PipeRequestError> {
+    principal
+        .check_active()
+        .map_err(PipeRequestError::NotSent)?;
+    let timeout = config.request_timeout;
+    tokio::time::timeout(
+        timeout,
+        pipe.request_with_progress(method, params, progress, config.max_progress_updates),
+    )
+    .await
+    .unwrap_or_else(|_elapsed| {
+        Err(PipeRequestError::AfterSend(McpError::Timeout {
+            method: method.to_owned(),
+            timeout_ms: timeout.as_millis() as u64,
+        }))
+    })
+}
+
+async fn kill_child_slot(slot: &ChildSlot) {
+    let mut guard = slot.lock().await;
+    if let Some(child) = guard.as_mut() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup during error or reconnect teardown"
+        )]
+        let _ = child.kill_tree().await;
+        *guard = None;
     }
 }
 
@@ -223,8 +471,10 @@ impl Drop for StdioMcpClient {
     fn drop(&mut self) {
         // The principal can outlive this client, so the child must leave the shared slot. If
         // somebody holds the lock, the child is being killed already.
-        if let Ok(mut child) = self.child.try_lock() {
-            drop(child.take());
+        if let Ok(slot_guard) = self.child.try_lock() {
+            if let Ok(mut child) = slot_guard.try_lock() {
+                drop(child.take());
+            }
         }
     }
 }
@@ -240,13 +490,18 @@ impl McpTransportClient for StdioMcpClient {
     }
 
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
-        list_all_tools(|params| self.rpc_request("tools/list", params)).await
+        list_all_tools(|params| self.rpc_request("tools/list", params, None, true)).await
     }
 
-    async fn call_tool(
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<McpCallResult, McpError> {
+        self.call_tool_with_progress(name, arguments, None).await
+    }
+
+    async fn call_tool_with_progress(
         &self,
         name: &str,
-        arguments: serde_json::Value,
+        arguments: Value,
+        progress: Option<ProgressReporter>,
     ) -> Result<McpCallResult, McpError> {
         let result = self
             .rpc_request(
@@ -255,8 +510,24 @@ impl McpTransportClient for StdioMcpClient {
                     "name": name,
                     "arguments": arguments,
                 }),
+                progress,
+                false,
             )
             .await?;
-        Ok(parse_call_result(result))
+        Ok(parse_call_result(result, self.config.max_media_bytes))
+    }
+
+    fn tools_list_revision(&self) -> u64 {
+        self.notifications.tools_list_revision()
+    }
+
+    fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {
+        Some(self.notifications.subscribe())
+    }
+
+    async fn reconnect(&self) -> Result<(), McpError> {
+        self.principal.check_active()?;
+        let mut pipe = self.pipe.lock().await;
+        self.respawn_locked(&mut pipe).await
     }
 }
