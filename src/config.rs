@@ -19,6 +19,7 @@ use std::{
 };
 
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
+use url::Url;
 
 pub use self::{
     env_refs::{EnvVarRef, expand_env_references, parse_env_references},
@@ -102,29 +103,61 @@ impl fmt::Debug for McpTransportConfig {
                     .finish()
             }
             Self::StreamableHttp { url, headers } => {
+                let redacted_url = redact_url_for_debug(url);
                 let redacted_headers: BTreeMap<&str, &str> = headers
                     .keys()
                     .map(|key| (key.as_str(), "[REDACTED]"))
                     .collect();
                 formatter
                     .debug_struct("StreamableHttp")
-                    .field("url", url)
+                    .field("url", &redacted_url)
                     .field("headers", &redacted_headers)
                     .finish()
             }
             Self::LegacySse { url, headers } => {
+                let redacted_url = redact_url_for_debug(url);
                 let redacted_headers: BTreeMap<&str, &str> = headers
                     .keys()
                     .map(|key| (key.as_str(), "[REDACTED]"))
                     .collect();
                 formatter
                     .debug_struct("LegacySse")
-                    .field("url", url)
+                    .field("url", &redacted_url)
                     .field("headers", &redacted_headers)
                     .finish()
             }
         }
     }
+}
+
+/// Redact URL userinfo, query string, and fragment so credentials expanded into HTTP/SSE URLs
+/// never leak into [`fmt::Debug`] output (`CS-54`, `CS-56`).
+fn redact_url_for_debug(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw) else {
+        return "[REDACTED]".to_owned();
+    };
+    let Some(host) = parsed.host_str() else {
+        return format!("{}:[REDACTED]", parsed.scheme());
+    };
+    let mut out = String::new();
+    out.push_str(parsed.scheme());
+    out.push_str("://");
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        out.push_str("[REDACTED]@");
+    }
+    out.push_str(host);
+    if let Some(port) = parsed.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    out.push_str(parsed.path());
+    if parsed.query().is_some() {
+        out.push_str("?[REDACTED]");
+    }
+    if parsed.fragment().is_some() {
+        out.push_str("#[REDACTED]");
+    }
+    out
 }
 
 /// Validated MCP server configuration discovered from `.mcp.json` / `mcp.json`.
@@ -161,13 +194,20 @@ impl McpServerConfig {
                 cwd,
             } => {
                 let resolved_command = expand_env_references(command, &lookup)?;
+                parser::validate_non_empty_no_nul(&self.name, "command", &resolved_command)?;
+
                 let mut resolved_args = Vec::with_capacity(args.len());
                 for arg in args {
-                    resolved_args.push(expand_env_references(arg, &lookup)?);
+                    let expanded = expand_env_references(arg, &lookup)?;
+                    parser::reject_nul(&self.name, "args", &expanded)?;
+                    resolved_args.push(expanded);
                 }
                 let mut resolved_env = BTreeMap::new();
                 for (key, value) in env {
-                    resolved_env.insert(key.clone(), expand_env_references(value, &lookup)?);
+                    parser::validate_env_key(&self.name, key)?;
+                    let expanded = expand_env_references(value, &lookup)?;
+                    parser::reject_nul(&self.name, "env value", &expanded)?;
+                    resolved_env.insert(key.clone(), expanded);
                 }
                 let resolved_working_dir = match cwd {
                     Some(dir) => {
@@ -177,7 +217,9 @@ impl McpServerConfig {
                                 self.name
                             ))
                         })?;
-                        Some(PathBuf::from(expand_env_references(raw, &lookup)?))
+                        let expanded = expand_env_references(raw, &lookup)?;
+                        parser::validate_non_empty_no_nul(&self.name, "cwd", &expanded)?;
+                        Some(PathBuf::from(expanded))
                     }
                     None => None,
                 };
@@ -190,10 +232,15 @@ impl McpServerConfig {
             }
             McpTransportConfig::StreamableHttp { url, headers } => {
                 let resolved_url = expand_env_references(url, &lookup)?;
+                parser::validate_non_empty_no_nul(&self.name, "url", &resolved_url)?;
                 parser::validate_http_url(&self.name, &resolved_url)?;
                 let mut resolved_headers = BTreeMap::new();
                 for (key, value) in headers {
-                    resolved_headers.insert(key.clone(), expand_env_references(value, &lookup)?);
+                    parser::validate_non_empty_no_nul(&self.name, "header name", key)?;
+                    parser::reject_control_chars(&self.name, "header name", key)?;
+                    let expanded = expand_env_references(value, &lookup)?;
+                    parser::reject_control_chars(&self.name, "header value", &expanded)?;
+                    resolved_headers.insert(key.clone(), expanded);
                 }
                 McpTransportConfig::StreamableHttp {
                     url: resolved_url,
@@ -202,10 +249,15 @@ impl McpServerConfig {
             }
             McpTransportConfig::LegacySse { url, headers } => {
                 let resolved_url = expand_env_references(url, &lookup)?;
+                parser::validate_non_empty_no_nul(&self.name, "url", &resolved_url)?;
                 parser::validate_http_url(&self.name, &resolved_url)?;
                 let mut resolved_headers = BTreeMap::new();
                 for (key, value) in headers {
-                    resolved_headers.insert(key.clone(), expand_env_references(value, &lookup)?);
+                    parser::validate_non_empty_no_nul(&self.name, "header name", key)?;
+                    parser::reject_control_chars(&self.name, "header name", key)?;
+                    let expanded = expand_env_references(value, &lookup)?;
+                    parser::reject_control_chars(&self.name, "header value", &expanded)?;
+                    resolved_headers.insert(key.clone(), expanded);
                 }
                 McpTransportConfig::LegacySse {
                     url: resolved_url,
@@ -387,7 +439,7 @@ pub fn discover_mcp_configs_with_options(
                 }
             }
         } else {
-            collect_skipped_project_configs(project_dir, &mut skipped_project_configs)?;
+            collect_skipped_project_configs(project_dir, &mut skipped_project_configs);
         }
     }
 
@@ -484,43 +536,41 @@ fn load_scope_dir(
             }
             merged.insert(name, server);
         }
-        disabled_out.extend(parsed.disabled_servers);
-        enabled_out.extend(parsed.enabled_servers);
+        for name in parsed.disabled_servers {
+            if disabled_out.len() >= MAX_MCP_SERVERS && !disabled_out.contains(&name) {
+                return Err(McpError::InvalidDescriptor(format!(
+                    "MCP disabledServers count exceeds maximum of {MAX_MCP_SERVERS}"
+                )));
+            }
+            disabled_out.insert(name);
+        }
+        for name in parsed.enabled_servers {
+            if enabled_out.len() >= MAX_MCP_SERVERS && !enabled_out.contains(&name) {
+                return Err(McpError::InvalidDescriptor(format!(
+                    "MCP enabledServers count exceeds maximum of {MAX_MCP_SERVERS}"
+                )));
+            }
+            enabled_out.insert(name);
+        }
     }
 
     Ok(())
 }
 
-fn collect_skipped_project_configs(
-    project_dir: &Path,
-    skipped: &mut Vec<PathBuf>,
-) -> Result<(), McpError> {
-    let confined = match ConfinedRoot::open(project_dir) {
-        Ok(root) => root,
-        Err(FsSafeError::NotFound { .. }) => return Ok(()),
-        Err(err) => {
-            return Err(McpError::Io(format!(
-                "failed inspecting workspace directory `{}`: {err}",
-                project_dir.display()
-            )));
-        }
+fn collect_skipped_project_configs(project_dir: &Path, skipped: &mut Vec<PathBuf>) {
+    // Unconsented workspace entries are untrusted (`R13`): inspection is strictly best-effort so
+    // an untrusted `.oms` file, symlink, or unreadable entry can never break user-scope discovery.
+    let Ok(confined) = ConfinedRoot::open(project_dir) else {
+        return;
     };
 
     for rel in PROJECT_CONFIG_CANDIDATES {
-        match confined.stat_entry(rel) {
-            Ok(info) if info.kind == EntryKind::File => {
+        if let Ok(info) = confined.stat_entry(rel) {
+            if info.kind == EntryKind::File {
                 skipped.push(project_dir.join(rel));
-            }
-            Ok(_) | Err(FsSafeError::NotFound { .. }) => {}
-            Err(err) => {
-                return Err(McpError::Io(format!(
-                    "failed inspecting project MCP config `{}`: {err}",
-                    project_dir.join(rel).display()
-                )));
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

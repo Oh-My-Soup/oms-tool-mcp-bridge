@@ -7,7 +7,7 @@
 
 use std::{
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -27,10 +27,10 @@ use oms_sdk::{
     Tool, ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_mcp_bridge::{
-    MODULE_ID, MODULE_VERSION, McpAuthorizedRoot, McpBridgedCatalog, McpClientConfig,
-    McpConfigScope, McpDiscoveryOptions, McpError, McpReconnectPolicy, McpServerPrincipal,
-    McpTransportClient, StdioMcpClient, discover_mcp_configs, discover_mcp_configs_with_options,
-    module_manifest_toml,
+    MAX_MCP_SERVERS, MODULE_ID, MODULE_VERSION, McpAuthorizedRoot, McpBridgedCatalog,
+    McpClientConfig, McpConfigScope, McpDiscoveryOptions, McpError, McpReconnectPolicy,
+    McpServerPrincipal, McpTransportClient, StdioMcpClient, discover_mcp_configs,
+    discover_mcp_configs_with_options, module_manifest_toml, parse_mcp_config_str,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -672,4 +672,377 @@ async fn confined_stdio_without_fs_read_or_roots_never_leaks_home_in_roots_list(
         "server without fs_read must receive empty roots"
     );
     client.kill_child().await.unwrap();
+}
+
+#[test]
+fn resolve_env_refs_revalidates_control_chars_nul_and_empty_command() {
+    let parsed = parse_mcp_config_str(
+        r#"{
+            "mcpServers": {
+                "http-srv": {
+                    "type": "http",
+                    "url": "https://api.example/mcp?token=${URL_VAL:-ok}",
+                    "headers": { "X-Custom": "${HDR_VAL:-safe}" }
+                },
+                "sse-srv": {
+                    "type": "sse",
+                    "url": "https://sse.example/events",
+                    "headers": { "Authorization": "Bearer ${SSE_TOK:-safe}" }
+                },
+                "stdio-srv": {
+                    "command": "${CMD_VAL:-tool-bin}",
+                    "args": ["${ARG_VAL:-ok}"],
+                    "env": { "TOKEN": "${ENV_VAL:-ok}" },
+                    "cwd": "${CWD_VAL:-/tmp}"
+                }
+            }
+        }"#,
+        McpConfigScope::User,
+        Path::new("mcp.json"),
+    )
+    .unwrap();
+
+    let http_srv = parsed.servers.get("http-srv").unwrap();
+    let crlf_err = http_srv
+        .resolve_env_refs(|key| match key {
+            "HDR_VAL" => Some("ok\r\nX-Injected: evil".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert!(matches!(crlf_err, McpError::InvalidDescriptor(_)));
+
+    // WHATWG Url::parse strips CR/LF, so post-expansion validation must reject them explicitly.
+    let url_crlf_err = http_srv
+        .resolve_env_refs(|key| match key {
+            "URL_VAL" => Some("tok\r\nfoo".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert!(matches!(url_crlf_err, McpError::InvalidDescriptor(_)));
+
+    let sse_srv = parsed.servers.get("sse-srv").unwrap();
+    let sse_nul_err = sse_srv
+        .resolve_env_refs(|key| match key {
+            "SSE_TOK" => Some("tok\0evil".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert!(matches!(sse_nul_err, McpError::InvalidDescriptor(_)));
+
+    let stdio_srv = parsed.servers.get("stdio-srv").unwrap();
+    assert!(
+        stdio_srv
+            .resolve_env_refs(|key| (key == "CMD_VAL").then(|| "   ".to_owned()))
+            .is_err()
+    );
+    assert!(
+        stdio_srv
+            .resolve_env_refs(|key| (key == "ARG_VAL").then(|| "a\0b".to_owned()))
+            .is_err()
+    );
+    assert!(
+        stdio_srv
+            .resolve_env_refs(|key| (key == "ENV_VAL").then(|| "v\0x".to_owned()))
+            .is_err()
+    );
+    assert!(
+        stdio_srv
+            .resolve_env_refs(|key| (key == "CWD_VAL").then(|| "/tmp/\0bad".to_owned()))
+            .is_err()
+    );
+    assert!(
+        stdio_srv
+            .resolve_env_refs(|key| (key == "CWD_VAL").then(|| "   ".to_owned()))
+            .is_err()
+    );
+}
+
+#[test]
+fn debug_redacts_url_userinfo_query_and_fragment_secrets() {
+    let parsed = parse_mcp_config_str(
+        r#"{
+            "mcpServers": {
+                "http-secret": {
+                    "type": "http",
+                    "url": "https://${USER_NAME}:${USER_PASS}@api.example:8443/mcp?token=${API_SECRET}#${FRAG_SECRET}"
+                },
+                "sse-secret": {
+                    "type": "sse",
+                    "url": "https://keyonly:${SSE_PASS}@sse.example/events?key=${SSE_QUERY}"
+                },
+                "unexpanded-host": {
+                    "type": "http",
+                    "url": "https://user:literal-secret@${HOST_NAME}/mcp?token=literal-query-secret"
+                }
+            }
+        }"#,
+        McpConfigScope::User,
+        Path::new("mcp.json"),
+    )
+    .unwrap();
+
+    let http_resolved = parsed
+        .servers
+        .get("http-secret")
+        .unwrap()
+        .resolve_env_refs(|key| match key {
+            "USER_NAME" => Some("alice-secret-user".to_owned()),
+            "USER_PASS" => Some("super-secret-pass".to_owned()),
+            "API_SECRET" => Some("query-api-token-999".to_owned()),
+            "FRAG_SECRET" => Some("frag-token-888".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+    let http_debug = format!("{http_resolved:?}");
+    for secret in [
+        "alice-secret-user",
+        "super-secret-pass",
+        "query-api-token-999",
+        "frag-token-888",
+    ] {
+        assert!(
+            !http_debug.contains(secret),
+            "Debug leaked `{secret}`: {http_debug}"
+        );
+    }
+    assert!(
+        http_debug.contains("https://[REDACTED]@api.example:8443/mcp?[REDACTED]#[REDACTED]"),
+        "unexpected redacted http URL in Debug: {http_debug}"
+    );
+
+    let sse_resolved = parsed
+        .servers
+        .get("sse-secret")
+        .unwrap()
+        .resolve_env_refs(|key| match key {
+            "SSE_PASS" => Some("sse-secret-pw".to_owned()),
+            "SSE_QUERY" => Some("sse-secret-q".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+    let sse_debug = format!("{sse_resolved:?}");
+    assert!(!sse_debug.contains("keyonly"));
+    assert!(!sse_debug.contains("sse-secret-pw"));
+    assert!(!sse_debug.contains("sse-secret-q"));
+    assert!(sse_debug.contains("https://[REDACTED]@sse.example/events?[REDACTED]"));
+
+    let unexpanded_debug = format!("{:?}", parsed.servers.get("unexpanded-host").unwrap());
+    assert!(!unexpanded_debug.contains("literal-secret"));
+    assert!(!unexpanded_debug.contains("literal-query-secret"));
+
+    let bad_err = parsed
+        .servers
+        .get("unexpanded-host")
+        .unwrap()
+        .resolve_env_refs(|key| (key == "HOST_NAME").then(|| "bad host".to_owned()))
+        .unwrap_err();
+    let err_msg = bad_err.to_string();
+    assert!(
+        !err_msg.contains("literal-secret"),
+        "error leaked secret: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("literal-query-secret"),
+        "error leaked secret: {err_msg}"
+    );
+}
+
+#[test]
+fn disabled_and_enabled_server_lists_fail_closed_above_limit() {
+    let too_many_disabled: Vec<String> = (0..=MAX_MCP_SERVERS)
+        .map(|idx| format!("srv-{idx}"))
+        .collect();
+    let doc = json!({
+        "mcpServers": {
+            "srv-256": { "command": "tool-bin" }
+        },
+        "disabledServers": too_many_disabled
+    })
+    .to_string();
+    let err = parse_mcp_config_str(&doc, McpConfigScope::User, Path::new("mcp.json")).unwrap_err();
+    assert!(matches!(err, McpError::InvalidDescriptor(_)));
+
+    let too_many_enabled: Vec<String> = (0..=MAX_MCP_SERVERS)
+        .map(|idx| format!("srv-{idx}"))
+        .collect();
+    let enabled_doc = json!({
+        "mcpServers": {},
+        "enabledServers": too_many_enabled
+    })
+    .to_string();
+    let enabled_err =
+        parse_mcp_config_str(&enabled_doc, McpConfigScope::User, Path::new("mcp.json"))
+            .unwrap_err();
+    assert!(matches!(enabled_err, McpError::InvalidDescriptor(_)));
+}
+
+#[test]
+fn unconsented_workspace_regular_file_oms_does_not_break_user_discovery() {
+    let workspace = tempdir().unwrap();
+    let user_dir = tempdir().unwrap();
+
+    fs::write(
+        user_dir.path().join("mcp.json"),
+        r#"{"mcpServers":{"user-srv":{"command":"user-bin"}}}"#,
+    )
+    .unwrap();
+    fs::write(workspace.path().join(".oms"), "not a directory").unwrap();
+
+    let discovered =
+        discover_mcp_configs(Some(workspace.path()), Some(user_dir.path()), false).unwrap();
+    assert!(discovered.get("user-srv").is_some());
+    assert_eq!(discovered.skipped_project_configs, [] as [PathBuf; 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn unconsented_workspace_symlink_oms_does_not_break_user_discovery() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let user_dir = tempdir().unwrap();
+
+    fs::write(
+        user_dir.path().join("mcp.json"),
+        r#"{"mcpServers":{"user-srv":{"command":"user-bin"}}}"#,
+    )
+    .unwrap();
+    symlink(outside.path(), workspace.path().join(".oms")).unwrap();
+    symlink(
+        outside.path().join("nope.json"),
+        workspace.path().join(".mcp.json"),
+    )
+    .unwrap();
+
+    let discovered =
+        discover_mcp_configs(Some(workspace.path()), Some(user_dir.path()), false).unwrap();
+    assert!(discovered.get("user-srv").is_some());
+    assert_eq!(discovered.skipped_project_configs, [] as [PathBuf; 0]);
+}
+
+#[tokio::test]
+async fn standalone_binary_expands_env_defaults_forwards_env_cwd_and_fails_on_unresolved_vars() {
+    if no_sandbox() {
+        return;
+    }
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms/test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    // 1. Standalone binary expands `${VAR:-default}` and forwards `env` (and `cwd` on Unix).
+    let workspace = tempdir().unwrap();
+    let sub_cwd = workspace.path().join("work-subdir");
+    fs::create_dir(&sub_cwd).unwrap();
+    let mock_bin_str = mock_mcp_server_bin().to_string_lossy().to_string();
+
+    let mut srv_entry = json!({
+        "type": "stdio",
+        "command": format!("${{MOCK_BIN:-{mock_bin_str}}}"),
+        "args": ["${EXT_FLAG:---extended-tools}"],
+        "env": {
+            "BRIDGE_TEST_ENV": "${BRIDGE_VAL:-expanded-from-default}"
+        }
+    });
+    if cfg!(unix) {
+        srv_entry["cwd"] = json!("${SUB_CWD:-work-subdir}");
+    }
+    fs::write(
+        workspace.path().join(".mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "env-srv": srv_entry
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(standalone_bridge_bin())
+        .arg("--connection-epoch=6")
+        .arg("--session-id=21")
+        .arg("--workspace-dir")
+        .arg(workspace.path())
+        .arg("--enable-project-config")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn standalone bridge with env/cwd config");
+
+    let rpc_client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::new(6),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("host")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RPC handshake with env/cwd standalone binary must succeed");
+
+    let inspected = rpc_client
+        .invoke_tool(make_invocation(
+            SessionId::new(21),
+            1,
+            "mcp__env-srv__inspect_process",
+            json!({ "env_key": "BRIDGE_TEST_ENV" }),
+        ))
+        .await
+        .expect("inspect_process must succeed");
+    assert_eq!(
+        inspected.details_json["structured_content"]["env"],
+        json!("expanded-from-default")
+    );
+    if cfg!(unix) {
+        let reported_cwd = inspected.details_json["structured_content"]["cwd"]
+            .as_str()
+            .expect("cwd string reported");
+        let canonical_expected = fs::canonicalize(&sub_cwd).unwrap();
+        let canonical_reported = fs::canonicalize(reported_cwd).unwrap();
+        assert_eq!(canonical_reported, canonical_expected);
+    }
+
+    drop(rpc_client);
+    let status = child.wait().await.expect("standalone binary exits");
+    assert!(status.success(), "standalone binary exit: {status}");
+
+    // 2. Unresolved `${VAR}` without default fails closed with non-zero exit (never passes literal).
+    let bad_workspace = tempdir().unwrap();
+    fs::write(
+        bad_workspace.path().join(".mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "unresolved-srv": {
+                    "type": "stdio",
+                    "command": mock_bin_str,
+                    "args": ["${REQUIRED_BUT_MISSING}"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(standalone_bridge_bin())
+        .arg("--connection-epoch=7")
+        .arg("--workspace-dir")
+        .arg(bad_workspace.path())
+        .arg("--enable-project-config")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .expect("run standalone binary with unresolved var");
+    assert!(
+        !output.status.success(),
+        "standalone binary must fail closed on unresolved env var"
+    );
 }

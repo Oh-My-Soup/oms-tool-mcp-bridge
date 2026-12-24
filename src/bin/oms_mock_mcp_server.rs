@@ -119,6 +119,16 @@ fn handle_request(
                     "description": "Add a dynamic tool and emit notifications/tools/list_changed.",
                     "inputSchema": { "type": "object" }
                 }));
+                tools.push(json!({
+                    "name": "inspect_process",
+                    "description": "Return a requested env variable and current working directory.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "env_key": { "type": "string" }
+                        }
+                    }
+                }));
             }
             if state.dynamic_tool_added {
                 tools.push(json!({
@@ -292,6 +302,29 @@ fn handle_request(
                             "content": [
                                 { "type": "text", "text": "dynamic tool enabled" }
                             ],
+                            "isError": false
+                        }
+                    })
+                }
+                "inspect_process" => {
+                    let env_val = args
+                        .get("env_key")
+                        .and_then(Value::as_str)
+                        .and_then(|key| std::env::var(key).ok());
+                    let cwd = std::env::current_dir()
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [
+                                { "type": "text", "text": "process inspected" }
+                            ],
+                            "structuredContent": {
+                                "env": env_val,
+                                "cwd": cwd
+                            },
                             "isError": false
                         }
                     })

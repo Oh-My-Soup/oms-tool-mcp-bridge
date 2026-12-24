@@ -96,8 +96,23 @@ pub fn parse_mcp_config_str(
         servers.insert(name, server);
     }
 
-    let disabled_servers = raw.disabled.into_iter().take(MAX_MCP_SERVERS).collect();
-    let enabled_servers = raw.enabled.into_iter().take(MAX_MCP_SERVERS).collect();
+    if raw.disabled.len() > MAX_MCP_SERVERS {
+        return Err(McpError::InvalidDescriptor(format!(
+            "MCP config `{}` lists {} disabledServers entries, exceeding max {MAX_MCP_SERVERS}",
+            source_path.display(),
+            raw.disabled.len()
+        )));
+    }
+    if raw.enabled.len() > MAX_MCP_SERVERS {
+        return Err(McpError::InvalidDescriptor(format!(
+            "MCP config `{}` lists {} enabledServers entries, exceeding max {MAX_MCP_SERVERS}",
+            source_path.display(),
+            raw.enabled.len()
+        )));
+    }
+
+    let disabled_servers = raw.disabled.into_iter().collect();
+    let enabled_servers = raw.enabled.into_iter().collect();
 
     Ok(ParsedMcpConfigFile {
         servers,
@@ -182,7 +197,7 @@ fn validate_raw_server(
                 )));
             }
             for (key, value) in &env {
-                validate_non_empty_no_nul(name, "env key", key)?;
+                validate_env_key(name, key)?;
                 reject_nul(name, "env value", value)?;
                 collect_env_refs(value, &mut env_var_refs);
             }
@@ -206,6 +221,7 @@ fn validate_raw_server(
         "http" | "sse" => {
             let url = entry.url.unwrap_or_default();
             validate_non_empty_no_nul(name, "url", &url)?;
+            reject_control_chars(name, "url", &url)?;
             collect_env_refs(&url, &mut env_var_refs);
             // Only validate URL syntax immediately when it does not contain unexpanded `${VAR}`
             // placeholders; URLs with placeholders are re-validated in `resolve_env_refs`.
@@ -251,7 +267,11 @@ fn validate_raw_server(
     })
 }
 
-fn validate_non_empty_no_nul(server: &str, field: &str, value: &str) -> Result<(), McpError> {
+pub(super) fn validate_non_empty_no_nul(
+    server: &str,
+    field: &str,
+    value: &str,
+) -> Result<(), McpError> {
     if value.trim().is_empty() {
         return Err(McpError::InvalidDescriptor(format!(
             "MCP server `{server}` requires non-empty `{field}`"
@@ -260,7 +280,17 @@ fn validate_non_empty_no_nul(server: &str, field: &str, value: &str) -> Result<(
     reject_nul(server, field, value)
 }
 
-fn reject_nul(server: &str, field: &str, value: &str) -> Result<(), McpError> {
+pub(super) fn validate_env_key(server: &str, key: &str) -> Result<(), McpError> {
+    validate_non_empty_no_nul(server, "env key", key)?;
+    if key.contains('=') {
+        return Err(McpError::InvalidDescriptor(format!(
+            "MCP server `{server}` field `env key` must not contain `=`"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn reject_nul(server: &str, field: &str, value: &str) -> Result<(), McpError> {
     if value.bytes().any(|byte| byte == 0) {
         return Err(McpError::InvalidDescriptor(format!(
             "MCP server `{server}` field `{field}` must not contain NUL bytes"
@@ -269,11 +299,14 @@ fn reject_nul(server: &str, field: &str, value: &str) -> Result<(), McpError> {
     Ok(())
 }
 
-fn reject_control_chars(server: &str, field: &str, value: &str) -> Result<(), McpError> {
-    if value
-        .bytes()
-        .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
-    {
+pub(super) fn reject_control_chars(server: &str, field: &str, value: &str) -> Result<(), McpError> {
+    if value.bytes().any(|byte| {
+        byte == 0
+            || byte == b'\r'
+            || byte == b'\n'
+            || (byte < 0x20 && byte != b'\t')
+            || byte == 0x7F
+    }) {
         return Err(McpError::InvalidDescriptor(format!(
             "MCP server `{server}` field `{field}` contains forbidden control characters"
         )));
@@ -282,10 +315,13 @@ fn reject_control_chars(server: &str, field: &str, value: &str) -> Result<(), Mc
 }
 
 pub(super) fn validate_http_url(server: &str, raw_url: &str) -> Result<(), McpError> {
+    if raw_url.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(McpError::InvalidDescriptor(format!(
+            "MCP server `{server}` field `url` contains forbidden control characters"
+        )));
+    }
     let parsed = Url::parse(raw_url).map_err(|err| {
-        McpError::InvalidDescriptor(format!(
-            "MCP server `{server}` has invalid URL `{raw_url}`: {err}"
-        ))
+        McpError::InvalidDescriptor(format!("MCP server `{server}` has invalid URL: {err}"))
     })?;
     match parsed.scheme() {
         "http" | "https" => Ok(()),
