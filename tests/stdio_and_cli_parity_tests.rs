@@ -758,21 +758,25 @@ fn resolve_env_refs_revalidates_control_chars_nul_and_empty_command() {
 }
 
 #[test]
-fn debug_redacts_url_userinfo_query_and_fragment_secrets() {
+fn debug_redacts_url_userinfo_path_query_and_fragment_secrets() {
     let parsed = parse_mcp_config_str(
         r#"{
             "mcpServers": {
                 "http-secret": {
                     "type": "http",
-                    "url": "https://${USER_NAME}:${USER_PASS}@api.example:8443/mcp?token=${API_SECRET}#${FRAG_SECRET}"
+                    "url": "https://${USER_NAME}:${USER_PASS}@api.example:8443/mcp/${PATH_SECRET}?token=${API_SECRET}#${FRAG_SECRET}"
                 },
                 "sse-secret": {
                     "type": "sse",
-                    "url": "https://keyonly:${SSE_PASS}@sse.example/events?key=${SSE_QUERY}"
+                    "url": "https://keyonly:${SSE_PASS}@sse.example/events/${SSE_PATH_SECRET}?key=${SSE_QUERY}"
+                },
+                "root-only": {
+                    "type": "http",
+                    "url": "https://root.example/"
                 },
                 "unexpanded-host": {
                     "type": "http",
-                    "url": "https://user:literal-secret@${HOST_NAME}/mcp?token=literal-query-secret"
+                    "url": "https://user:literal-secret@${HOST_NAME}/mcp/literal-path-secret?token=literal-query-secret"
                 }
             }
         }"#,
@@ -788,6 +792,7 @@ fn debug_redacts_url_userinfo_query_and_fragment_secrets() {
         .resolve_env_refs(|key| match key {
             "USER_NAME" => Some("alice-secret-user".to_owned()),
             "USER_PASS" => Some("super-secret-pass".to_owned()),
+            "PATH_SECRET" => Some("path-bearer-token-777".to_owned()),
             "API_SECRET" => Some("query-api-token-999".to_owned()),
             "FRAG_SECRET" => Some("frag-token-888".to_owned()),
             _ => None,
@@ -797,6 +802,7 @@ fn debug_redacts_url_userinfo_query_and_fragment_secrets() {
     for secret in [
         "alice-secret-user",
         "super-secret-pass",
+        "path-bearer-token-777",
         "query-api-token-999",
         "frag-token-888",
     ] {
@@ -806,7 +812,7 @@ fn debug_redacts_url_userinfo_query_and_fragment_secrets() {
         );
     }
     assert!(
-        http_debug.contains("https://[REDACTED]@api.example:8443/mcp?[REDACTED]#[REDACTED]"),
+        http_debug.contains("https://[REDACTED]@api.example:8443/[REDACTED]?[REDACTED]#[REDACTED]"),
         "unexpected redacted http URL in Debug: {http_debug}"
     );
 
@@ -816,6 +822,7 @@ fn debug_redacts_url_userinfo_query_and_fragment_secrets() {
         .unwrap()
         .resolve_env_refs(|key| match key {
             "SSE_PASS" => Some("sse-secret-pw".to_owned()),
+            "SSE_PATH_SECRET" => Some("sse-path-token-666".to_owned()),
             "SSE_QUERY" => Some("sse-secret-q".to_owned()),
             _ => None,
         })
@@ -823,11 +830,19 @@ fn debug_redacts_url_userinfo_query_and_fragment_secrets() {
     let sse_debug = format!("{sse_resolved:?}");
     assert!(!sse_debug.contains("keyonly"));
     assert!(!sse_debug.contains("sse-secret-pw"));
+    assert!(!sse_debug.contains("sse-path-token-666"));
     assert!(!sse_debug.contains("sse-secret-q"));
-    assert!(sse_debug.contains("https://[REDACTED]@sse.example/events?[REDACTED]"));
+    assert!(sse_debug.contains("https://[REDACTED]@sse.example/[REDACTED]?[REDACTED]"));
+
+    let root_debug = format!("{:?}", parsed.servers.get("root-only").unwrap());
+    assert!(
+        root_debug.contains("https://root.example/"),
+        "root path should remain preserved: {root_debug}"
+    );
 
     let unexpanded_debug = format!("{:?}", parsed.servers.get("unexpanded-host").unwrap());
     assert!(!unexpanded_debug.contains("literal-secret"));
+    assert!(!unexpanded_debug.contains("literal-path-secret"));
     assert!(!unexpanded_debug.contains("literal-query-secret"));
 
     let bad_err = parsed

@@ -130,8 +130,9 @@ impl fmt::Debug for McpTransportConfig {
     }
 }
 
-/// Redact URL userinfo, query string, and fragment so credentials expanded into HTTP/SSE URLs
-/// never leak into [`fmt::Debug`] output (`CS-54`, `CS-56`).
+/// Redact URL userinfo, non-root path, query string, and fragment so credentials expanded into
+/// HTTP/SSE URLs (including path-embedded tokens such as `https://host/mcp/${TOKEN}`) never leak
+/// into [`fmt::Debug`] output (`CS-54`, `CS-56`).
 fn redact_url_for_debug(raw: &str) -> String {
     let Ok(parsed) = Url::parse(raw) else {
         return "[REDACTED]".to_owned();
@@ -150,7 +151,11 @@ fn redact_url_for_debug(raw: &str) -> String {
         out.push(':');
         out.push_str(&port.to_string());
     }
-    out.push_str(parsed.path());
+    match parsed.path() {
+        "" => {}
+        "/" => out.push('/'),
+        _ => out.push_str("/[REDACTED]"),
+    }
     if parsed.query().is_some() {
         out.push_str("?[REDACTED]");
     }
