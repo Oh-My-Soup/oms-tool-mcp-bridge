@@ -206,7 +206,22 @@ impl StdioMcpClient {
         let mut guard = slot.lock().await;
         match guard.as_mut() {
             None => true,
-            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            Some(child) => {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    return true;
+                }
+                // On Unix (notably macOS XNU), a child entering `SZOMB` / teardown can report
+                // `!process_is_running(pid)` slightly before `waitpid(WNOHANG)` observes exit.
+                // Because `child` has not been reaped yet, the kernel cannot reuse `pid`.
+                #[cfg(unix)]
+                {
+                    let pid = self.pid();
+                    if pid > 0 && !oms_confinement::process_is_running(pid) {
+                        return true;
+                    }
+                }
+                false
+            }
         }
     }
 
