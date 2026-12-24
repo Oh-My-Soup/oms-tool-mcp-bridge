@@ -32,7 +32,7 @@ use oms_tool_mcp_bridge::{
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use tokio::sync::mpsc;
+use tokio::sync::{Barrier, mpsc};
 
 type StreamSender = mpsc::Sender<Result<Vec<u8>, SdkError>>;
 
@@ -718,4 +718,625 @@ async fn legacy_sse_rejects_cross_origin_endpoint_without_posting() {
         [] as [String; 0],
         "client must never POST to a cross-origin endpoint"
     );
+}
+
+#[tokio::test]
+async fn legacy_sse_long_lived_stream_survives_keepalives_and_multiframe_chunks() {
+    let principal =
+        make_http_principal("keepalive-sse", SessionId::new(83), "domain-ka-sse", false);
+    let broker = Arc::new(LegacySseMockBroker::new("/messages?session=ka"));
+
+    // Small per-frame byte cap so any leaked keepalive/framing bytes would fail quickly.
+    let config = McpClientConfig::default()
+        .with_max_line_bytes(512)
+        .with_reconnect_policy(McpReconnectPolicy::disabled());
+
+    let client = LegacySseMcpClient::connect(
+        principal,
+        "https://mcp.example.test/sse",
+        broker.clone(),
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        config,
+    )
+    .await
+    .expect("Legacy SSE connect succeeds");
+
+    // Push far more than 2 * max_line_bytes of keepalive comments, ignored fields, and a single
+    // chunk containing many valid small notifications totaling > 4 * max_line_bytes.
+    let stream_tx = broker.stream_tx.lock().unwrap().clone().unwrap();
+    for _ in 0..40 {
+        stream_tx
+            .send(Ok(
+                b": keepalive comment payload\n\n: single-line-ping\nid: 42\nretry: 3000\n\n"
+                    .to_vec(),
+            ))
+            .await
+            .unwrap();
+    }
+    let mut burst = String::new();
+    for _ in 0..30 {
+        burst.push_str(
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{}}\n\n",
+        );
+    }
+    assert!(burst.len() > 512 * 4);
+    stream_tx.send(Ok(burst.into_bytes())).await.unwrap();
+
+    // Stream remains completely healthy and answers subsequent RPCs.
+    let call = client.call_tool("legacy_ping", json!({})).await.unwrap();
+    assert_eq!(
+        call.content,
+        vec![ContentBlock::Text {
+            text: "legacy-pong".to_owned(),
+        }]
+    );
+    assert!(client.tools_list_revision() >= 30);
+}
+
+/// Mock legacy SSE broker whose stream can immediately close right after emitting `event: endpoint`,
+/// or keep old stream senders alive to test old-reader-exit isolation and concurrent reconnects.
+struct RaceTestLegacySseBroker {
+    close_after_endpoint_once: AtomicBool,
+    stream_opens: AtomicUsize,
+    active_tx: Mutex<Option<StreamSender>>,
+    archived_txs: Mutex<Vec<StreamSender>>,
+    delay_initialize: AtomicBool,
+}
+
+impl RaceTestLegacySseBroker {
+    fn new(close_after_endpoint_once: bool) -> Self {
+        Self {
+            close_after_endpoint_once: AtomicBool::new(close_after_endpoint_once),
+            stream_opens: AtomicUsize::new(0),
+            active_tx: Mutex::new(None),
+            archived_txs: Mutex::new(Vec::new()),
+            delay_initialize: AtomicBool::new(false),
+        }
+    }
+
+    fn drop_active_stream(&self) {
+        self.active_tx.lock().unwrap().take();
+    }
+
+    fn archive_active_stream_without_closing(&self) {
+        if let Some(tx) = self.active_tx.lock().unwrap().take() {
+            self.archived_txs.lock().unwrap().push(tx);
+        }
+    }
+
+    fn drop_archived_streams(&self) {
+        self.archived_txs.lock().unwrap().clear();
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for RaceTestLegacySseBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let id = parsed.get("id").cloned();
+
+        if method == "initialize" && self.delay_initialize.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let stream_tx = self.active_tx.lock().unwrap().clone();
+        if let Some(tx) = stream_tx {
+            let reply = match method {
+                "initialize" => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "serverInfo": { "name": "race-legacy", "version": "1.0.0" }
+                    }
+                })),
+                "tools/list" => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "ping",
+                            "description": "ping",
+                            "inputSchema": { "type": "object" }
+                        }]
+                    }
+                })),
+                "tools/call" => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "ok" }],
+                        "isError": false
+                    }
+                })),
+                _ => None,
+            };
+            if let Some(msg) = reply {
+                let frame = format!("event: message\ndata: {msg}\n\n");
+                drop(tx.send(Ok(frame.into_bytes())).await);
+            }
+        }
+
+        Ok(HttpBrokerResponse {
+            status: 202,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let open_num = self.stream_opens.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = mpsc::channel(32);
+        let endpoint = format!("event: endpoint\ndata: /messages?gen={open_num}\n\n");
+        tx.send(Ok(endpoint.into_bytes())).await.unwrap();
+
+        if self.close_after_endpoint_once.swap(false, Ordering::SeqCst) {
+            // Drop `tx` immediately so the SSE stream hits EOF right after `event: endpoint`!
+            drop(tx);
+        } else {
+            *self.active_tx.lock().unwrap() = Some(tx);
+        }
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), "text/event-stream".to_owned());
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+#[tokio::test]
+async fn legacy_sse_immediate_eof_after_endpoint_fails_closed_without_stranding_client() {
+    let principal = make_http_principal("eof-sse", SessionId::new(84), "domain-eof-sse", false);
+    let broker = Arc::new(RaceTestLegacySseBroker::new(true));
+
+    // Initial stream closes immediately after `event: endpoint`: connect must fail fast (not hang
+    // until request_timeout with connected=true).
+    let err = LegacySseMcpClient::connect(
+        Arc::clone(&principal),
+        "https://mcp.example.test/sse",
+        broker.clone(),
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        McpClientConfig::default().with_request_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .err()
+    .expect("immediate EOF after endpoint must fail closed");
+    assert!(
+        matches!(err, McpError::TransportClosed(_)),
+        "expected fast TransportClosed, got {err:?}"
+    );
+
+    // Subsequent connect succeeds cleanly and if a reconnect attempt sees immediate EOF right
+    // after `event: endpoint`, the next backoff attempt recovers cleanly!
+    let client = LegacySseMcpClient::connect(
+        principal,
+        "https://mcp.example.test/sse",
+        broker.clone(),
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        McpClientConfig::default()
+            .with_request_timeout(Duration::from_secs(2))
+            .with_reconnect_policy(McpReconnectPolicy {
+                max_attempts: 3,
+                base_delay: Duration::from_millis(5),
+                max_delay: Duration::from_millis(20),
+            }),
+    )
+    .await
+    .expect("healthy connect succeeds");
+
+    // Drop stream, arm one immediate-EOF-after-endpoint reconnect attempt, then call tool.
+    broker.drop_active_stream();
+    broker
+        .close_after_endpoint_once
+        .store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let res = client.call_tool("ping", json!({})).await.unwrap();
+    assert_eq!(
+        res.content,
+        vec![ContentBlock::Text {
+            text: "ok".to_owned(),
+        }]
+    );
+    assert_eq!(client.reconnect_count(), 1);
+}
+
+#[tokio::test]
+async fn legacy_sse_concurrent_rpc_calls_on_dropped_stream_share_single_reconnect() {
+    let principal = make_http_principal("conc-sse", SessionId::new(85), "domain-conc-sse", false);
+    let broker = Arc::new(RaceTestLegacySseBroker::new(false));
+    broker.delay_initialize.store(true, Ordering::SeqCst);
+
+    let client = Arc::new(
+        LegacySseMcpClient::connect(
+            principal,
+            "https://mcp.example.test/sse",
+            broker.clone(),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            McpClientConfig::default()
+                .with_request_timeout(Duration::from_secs(2))
+                .with_reconnect_policy(McpReconnectPolicy {
+                    max_attempts: 2,
+                    base_delay: Duration::from_millis(5),
+                    max_delay: Duration::from_millis(20),
+                }),
+        )
+        .await
+        .expect("connect succeeds"),
+    );
+
+    broker.drop_active_stream();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let caller_count = 4;
+    let barrier = Arc::new(Barrier::new(caller_count));
+    let mut handles = Vec::new();
+    for _ in 0..caller_count {
+        let client_ref = Arc::clone(&client);
+        let barrier_ref = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier_ref.wait().await;
+            client_ref.list_tools().await
+        }));
+    }
+
+    for handle in handles {
+        let tools = handle
+            .await
+            .expect("task joins cleanly")
+            .expect("concurrent caller must succeed without hanging or aborting sibling");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "ping");
+    }
+
+    assert_eq!(
+        client.reconnect_count(),
+        1,
+        "concurrent callers must coalesce into a single reconnect"
+    );
+    assert_eq!(
+        broker.stream_opens.load(Ordering::SeqCst),
+        2,
+        "expected exactly 1 initial open + 1 reconnect open"
+    );
+
+    // Also verify an old reader exiting after a new stream opened does not clobber the new stream.
+    broker.archive_active_stream_without_closing();
+    client
+        .reconnect()
+        .await
+        .expect("explicit reconnect opens gen 3");
+    broker.drop_archived_streams();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let after_old_exit = client.call_tool("ping", json!({})).await.unwrap();
+    assert_eq!(
+        after_old_exit.content,
+        vec![ContentBlock::Text {
+            text: "ok".to_owned(),
+        }]
+    );
+    assert_eq!(
+        client.reconnect_count(),
+        2,
+        "exiting old stream must not force an unnecessary reconnect on gen 3"
+    );
+}
+
+struct ConcurrentStaleHttpBroker {
+    current_valid_session: Mutex<String>,
+    session_counter: AtomicUsize,
+    initialize_count: AtomicUsize,
+}
+
+impl ConcurrentStaleHttpBroker {
+    fn new() -> Self {
+        Self {
+            current_valid_session: Mutex::new(String::new()),
+            session_counter: AtomicUsize::new(0),
+            initialize_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn expire_current_session(&self) {
+        *self.current_valid_session.lock().unwrap() = "expired-placeholder".to_owned();
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ConcurrentStaleHttpBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Ok(HttpBrokerResponse {
+            status: 202,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let id = parsed.get("id").cloned();
+
+        if method == "initialize" {
+            self.initialize_count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let next_num = self.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let sid = format!("rotated-sess-{next_num}");
+            *self.current_valid_session.lock().unwrap() = sid.clone();
+
+            let mut headers = BTreeMap::new();
+            headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+            headers.insert("Mcp-Session-Id".to_owned(), sid);
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "serverInfo": { "name": "conc-http", "version": "1.0.0" }
+                }
+            }))
+            .unwrap();
+            let (tx, rx) = mpsc::channel(2);
+            tx.send(Ok(body)).await.unwrap();
+            return Ok(HttpBrokerStreamResponse {
+                status: 200,
+                headers,
+                final_url: req.url,
+                redirect_count: 0,
+                chunks: rx,
+            });
+        }
+
+        if method == "notifications/initialized" {
+            let (_, rx) = mpsc::channel(1);
+            return Ok(HttpBrokerStreamResponse {
+                status: 202,
+                headers: BTreeMap::new(),
+                final_url: req.url,
+                redirect_count: 0,
+                chunks: rx,
+            });
+        }
+
+        let valid_sid = self.current_valid_session.lock().unwrap().clone();
+        if req.headers.get("mcp-session-id").map(String::as_str) != Some(valid_sid.as_str()) {
+            let (_, rx) = mpsc::channel(1);
+            return Ok(HttpBrokerStreamResponse {
+                status: 404,
+                headers: BTreeMap::new(),
+                final_url: req.url,
+                redirect_count: 0,
+                chunks: rx,
+            });
+        }
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": "fresh-ok" }],
+                "isError": false
+            }
+        }))
+        .unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(body)).await.unwrap();
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+#[tokio::test]
+async fn streamable_http_concurrent_stale_session_calls_share_single_reinitialize() {
+    let principal = make_http_principal("conc-http", SessionId::new(86), "domain-conc-http", false);
+    let broker = Arc::new(ConcurrentStaleHttpBroker::new());
+
+    let client = Arc::new(
+        StreamableHttpMcpClient::connect(
+            principal,
+            "https://mcp.example.test/rpc",
+            broker.clone(),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            McpClientConfig::default().with_reconnect_policy(McpReconnectPolicy {
+                max_attempts: 2,
+                base_delay: Duration::from_millis(5),
+                max_delay: Duration::from_millis(20),
+            }),
+        )
+        .await
+        .expect("connect succeeds"),
+    );
+    assert_eq!(client.session_id().await.as_deref(), Some("rotated-sess-1"));
+
+    // Expire session 1 so all concurrent callers receive HTTP 404 for the same stale session ID.
+    broker.expire_current_session();
+
+    let caller_count = 4;
+    let barrier = Arc::new(Barrier::new(caller_count));
+    let mut handles = Vec::new();
+    for _ in 0..caller_count {
+        let client_ref = Arc::clone(&client);
+        let barrier_ref = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier_ref.wait().await;
+            client_ref.call_tool("ping", json!({})).await
+        }));
+    }
+
+    for handle in handles {
+        let res = handle
+            .await
+            .expect("task joins cleanly")
+            .expect("concurrent caller succeeds on rotated session");
+        assert_eq!(
+            res.content,
+            vec![ContentBlock::Text {
+                text: "fresh-ok".to_owned(),
+            }]
+        );
+    }
+
+    assert_eq!(
+        client.reconnect_count(),
+        1,
+        "sibling callers must reuse freshly established session instead of re-initializing"
+    );
+    assert_eq!(
+        broker.initialize_count.load(Ordering::SeqCst),
+        2,
+        "expected 1 initial initialize + 1 shared reinitialize"
+    );
+    assert_eq!(client.session_id().await.as_deref(), Some("rotated-sess-2"));
+}
+
+struct MaliciousSessionIdBroker {
+    session_id_header: String,
+    legacy_mode: bool,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for MaliciousSessionIdBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Ok(HttpBrokerResponse {
+            status: 202,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let mut headers = BTreeMap::new();
+        headers.insert("Mcp-Session-Id".to_owned(), self.session_id_header.clone());
+        let (tx, rx) = mpsc::channel(4);
+        if self.legacy_mode {
+            headers.insert("Content-Type".to_owned(), "text/event-stream".to_owned());
+            tx.send(Ok(b"event: endpoint\ndata: /messages\n\n".to_vec()))
+                .await
+                .unwrap();
+        } else {
+            headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": parsed.get("id"),
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "serverInfo": { "name": "bad-sid", "version": "1.0.0" }
+                }
+            }))
+            .unwrap();
+            tx.send(Ok(body)).await.unwrap();
+        }
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+#[tokio::test]
+async fn http_and_legacy_sse_reject_malformed_or_oversized_session_id_headers() {
+    let invalid_headers = [
+        "sess\r\nX-Injected: evil".to_owned(),
+        "sess\0nul".to_owned(),
+        "x".repeat(1024),
+    ];
+
+    for bad_sid in invalid_headers {
+        let http_principal =
+            make_http_principal("bad-sid-http", SessionId::new(87), "domain-bad-http", false);
+        let http_err = StreamableHttpMcpClient::connect(
+            http_principal,
+            "https://mcp.example.test/rpc",
+            Arc::new(MaliciousSessionIdBroker {
+                session_id_header: bad_sid.clone(),
+                legacy_mode: false,
+            }),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            McpClientConfig::default(),
+        )
+        .await
+        .err()
+        .expect("StreamableHttpMcpClient must fail closed on invalid Mcp-Session-Id");
+        assert!(
+            matches!(http_err, McpError::Protocol(_)),
+            "expected Protocol error, got {http_err:?}"
+        );
+
+        let sse_principal =
+            make_http_principal("bad-sid-sse", SessionId::new(88), "domain-bad-sse", false);
+        let sse_err = LegacySseMcpClient::connect(
+            sse_principal,
+            "https://mcp.example.test/sse",
+            Arc::new(MaliciousSessionIdBroker {
+                session_id_header: bad_sid,
+                legacy_mode: true,
+            }),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            McpClientConfig::default(),
+        )
+        .await
+        .err()
+        .expect("LegacySseMcpClient must fail closed on invalid Mcp-Session-Id");
+        assert!(
+            matches!(sse_err, McpError::Protocol(_)),
+            "expected Protocol error, got {sse_err:?}"
+        );
+    }
 }

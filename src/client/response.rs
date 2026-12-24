@@ -336,6 +336,17 @@ fn map_binary_media(
     artifacts: &mut Vec<ToolArtifact>,
     media_payloads: &mut Vec<McpMediaPayload>,
 ) {
+    if artifacts.len() >= MAX_ARTIFACTS_PER_OUTPUT
+        || media_payloads.len() >= MAX_ARTIFACTS_PER_OUTPUT
+    {
+        content.push(ContentBlock::Text {
+            text: format!(
+                "[MCP media `{artifact_name}` ({media_type}) omitted: artifact limit ({MAX_ARTIFACTS_PER_OUTPUT}) reached]"
+            ),
+        });
+        return;
+    }
+
     let Some(b64) = raw_base64 else {
         content.push(ContentBlock::Text {
             text: format!("[MCP media `{artifact_name}` ({media_type}) missing base64 data]"),
@@ -387,24 +398,20 @@ fn map_binary_media(
         });
     }
 
-    if artifacts.len() < MAX_ARTIFACTS_PER_OUTPUT {
-        artifacts.push(ToolArtifact {
-            name: artifact_name.to_owned(),
-            media_type: media_type.to_owned(),
-            blob_ref: blob_ref.clone(),
-            digest: digest.clone(),
-            byte_size,
-        });
-    }
+    artifacts.push(ToolArtifact {
+        name: artifact_name.to_owned(),
+        media_type: media_type.to_owned(),
+        blob_ref: blob_ref.clone(),
+        digest: digest.clone(),
+        byte_size,
+    });
 
-    if media_payloads.len() < MAX_ARTIFACTS_PER_OUTPUT {
-        media_payloads.push(McpMediaPayload {
-            blob_ref,
-            digest,
-            media_type: media_type.to_owned(),
-            bytes,
-        });
-    }
+    media_payloads.push(McpMediaPayload {
+        blob_ref,
+        digest,
+        media_type: media_type.to_owned(),
+        bytes,
+    });
 }
 
 fn decode_base64_bounded(raw: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
@@ -700,5 +707,59 @@ mod tests {
         let parsed = parse_call_result(raw, MAX_INLINE_IMAGE_BYTES);
         assert_eq!(parsed.content.len(), 1);
         assert_eq!(parsed.structured_content, Some(json!({ "a": 1 })));
+    }
+
+    #[test]
+    fn media_beyond_artifact_cap_does_not_emit_dangling_blob_refs() {
+        let total_items = MAX_ARTIFACTS_PER_OUTPUT + 16;
+        let items: Vec<Value> = (0..total_items)
+            .map(|idx| {
+                let mut payload = b"\x89PNG\r\n\x1a\n".to_vec();
+                payload.extend_from_slice(&idx.to_be_bytes());
+                json!({
+                    "type": "image",
+                    "data": encode_base64(&payload),
+                    "mimeType": "image/png"
+                })
+            })
+            .collect();
+
+        let parsed = parse_call_result(
+            json!({ "content": items, "isError": false }),
+            MAX_INLINE_IMAGE_BYTES,
+        );
+        assert_eq!(parsed.artifacts.len(), MAX_ARTIFACTS_PER_OUTPUT);
+        assert_eq!(parsed.media_payloads.len(), MAX_ARTIFACTS_PER_OUTPUT);
+        assert_eq!(parsed.content.len(), total_items);
+
+        let mut resolver = InMemoryImagePayloadResolver::new();
+        parsed.populate_image_resolver(&mut resolver);
+
+        let mut ref_count = 0_usize;
+        let mut omitted_text_count = 0_usize;
+        for block in &parsed.content {
+            match block {
+                ContentBlock::ImageRef {
+                    blob_ref,
+                    media_type,
+                } => {
+                    ref_count += 1;
+                    resolve_and_encode_image_ref(blob_ref, media_type, &resolver, None)
+                        .expect("every emitted ImageRef must resolve in media_payloads");
+                }
+                ContentBlock::ArtifactRef { .. } => {
+                    panic!("unexpected ArtifactRef in image-only result");
+                }
+                ContentBlock::Text { text } => {
+                    assert!(text.contains("artifact limit"), "unexpected text: {text}");
+                    omitted_text_count += 1;
+                }
+                other => {
+                    panic!("unexpected content block variant: {other:?}");
+                }
+            }
+        }
+        assert_eq!(ref_count, MAX_ARTIFACTS_PER_OUTPUT);
+        assert_eq!(omitted_text_count, 16);
     }
 }

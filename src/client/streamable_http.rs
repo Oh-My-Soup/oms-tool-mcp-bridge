@@ -31,7 +31,10 @@ use super::{
     },
     response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
     roots::{answer_server_request, client_initialize_capabilities},
-    sse_framing::{BoundedSseDecoder, find_header_case_insensitive, parse_sse_jsonrpc_messages},
+    sse_framing::{
+        BoundedSseDecoder, find_header_case_insensitive, parse_sse_jsonrpc_messages,
+        validate_mcp_session_id, validate_protocol_version_header,
+    },
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
 
@@ -54,6 +57,16 @@ impl Default for HttpBrokerEpochs {
     }
 }
 
+struct HttpSessionState {
+    session_id: Option<String>,
+    generation: u64,
+}
+
+struct ReinitTrigger {
+    observed_generation: u64,
+    stale_session_id: Option<String>,
+}
+
 /// Streamable HTTP MCP JSON-RPC 2.0 client routed strictly through
 /// [`oms_sdk::HttpCredentialBroker`] with [`RedirectPolicy::DenyAll`] (RFC-0001 §4.3, B5).
 ///
@@ -72,7 +85,7 @@ pub struct StreamableHttpMcpClient {
     epochs: HttpBrokerEpochs,
     config: McpClientConfig,
     server_info: McpServerInfo,
-    mcp_session_id: Mutex<Option<String>>,
+    session_state: Mutex<HttpSessionState>,
     negotiated_protocol_version: Mutex<Option<String>>,
     next_id: AtomicU64,
     notifications: Arc<McpNotificationHub>,
@@ -82,8 +95,16 @@ pub struct StreamableHttpMcpClient {
 
 enum PostOutcome {
     Value(Value),
-    StaleSession(String),
-    TransientStatus { status: u16, detail: String },
+    StaleSession {
+        detail: String,
+        stale_session_id: Option<String>,
+        observed_generation: u64,
+    },
+    TransientStatus {
+        status: u16,
+        detail: String,
+        observed_generation: u64,
+    },
 }
 
 impl StreamableHttpMcpClient {
@@ -126,7 +147,10 @@ impl StreamableHttpMcpClient {
                 version: String::new(),
                 protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             },
-            mcp_session_id: Mutex::new(None),
+            session_state: Mutex::new(HttpSessionState {
+                session_id: None,
+                generation: 0,
+            }),
             negotiated_protocol_version: Mutex::new(None),
             next_id: AtomicU64::new(1),
             notifications: Arc::new(McpNotificationHub::new()),
@@ -141,7 +165,7 @@ impl StreamableHttpMcpClient {
 
     /// Current tracked `Mcp-Session-Id` header value, if assigned by the server.
     pub async fn session_id(&self) -> Option<String> {
-        self.mcp_session_id.lock().await.clone()
+        self.session_state.lock().await.session_id.clone()
     }
 
     /// Number of successful bounded reconnects performed by this client.
@@ -162,17 +186,38 @@ impl StreamableHttpMcpClient {
                 "version": self.config.client_version,
             }
         });
-        let init_result = match self.post_rpc_once("initialize", params, None).await? {
+        // Keep in-flight initialization headers isolated from shared `session_state` so concurrent
+        // callers never observe a half-cleared or half-initialized session during reconnects.
+        let mut pending_session: Option<String> = None;
+        let init_result = match self
+            .post_rpc_once(
+                "initialize",
+                params,
+                None,
+                Some((&mut pending_session, None)),
+            )
+            .await?
+        {
             PostOutcome::Value(val) => val,
-            PostOutcome::StaleSession(msg) => return Err(McpError::HttpBroker(msg)),
-            PostOutcome::TransientStatus { detail, .. } => {
+            PostOutcome::StaleSession { detail, .. }
+            | PostOutcome::TransientStatus { detail, .. } => {
                 return Err(McpError::HttpBroker(detail));
             }
         };
         let info = parse_server_info(&init_result);
+        validate_protocol_version_header(&info.protocol_version)?;
+        self.post_notification(
+            "notifications/initialized",
+            json!({}),
+            Some((&mut pending_session, Some(info.protocol_version.as_str()))),
+        )
+        .await?;
+
         *self.negotiated_protocol_version.lock().await = Some(info.protocol_version.clone());
-        self.post_notification("notifications/initialized", json!({}))
-            .await?;
+        let mut state = self.session_state.lock().await;
+        state.session_id = pending_session;
+        state.generation = state.generation.saturating_add(1);
+        drop(state);
         Ok(info)
     }
 
@@ -183,7 +228,8 @@ impl StreamableHttpMcpClient {
     async fn build_post_request(
         &self,
         payload: &Value,
-    ) -> Result<(HttpBrokerRequest, Option<String>), McpError> {
+        override_headers: Option<(Option<&str>, Option<&str>)>,
+    ) -> Result<(HttpBrokerRequest, Option<String>, u64), McpError> {
         self.principal.check_active()?;
         let body = serde_json::to_vec(payload).map_err(|error| {
             McpError::Protocol(format!("failed serializing HTTP MCP body: {error}"))
@@ -195,11 +241,25 @@ impl StreamableHttpMcpClient {
             "accept".to_owned(),
             "application/json, text/event-stream".to_owned(),
         );
-        let sent_session = self.mcp_session_id.lock().await.clone();
+        let (sent_session, sent_generation, protocol_version) =
+            if let Some((sid_override, ver_override)) = override_headers {
+                (
+                    sid_override.map(ToOwned::to_owned),
+                    self.session_state.lock().await.generation,
+                    ver_override.map(ToOwned::to_owned),
+                )
+            } else {
+                let state = self.session_state.lock().await;
+                let sid = state.session_id.clone();
+                let gen_id = state.generation;
+                drop(state);
+                let ver = self.negotiated_protocol_version.lock().await.clone();
+                (sid, gen_id, ver)
+            };
         if let Some(sid) = &sent_session {
             headers.insert("mcp-session-id".to_owned(), sid.clone());
         }
-        if let Some(version) = self.negotiated_protocol_version.lock().await.clone() {
+        if let Some(version) = protocol_version {
             headers.insert("mcp-protocol-version".to_owned(), version);
         }
 
@@ -219,41 +279,60 @@ impl StreamableHttpMcpClient {
             policy_epoch: self.epochs.policy_epoch,
             capability_epoch: self.epochs.capability_epoch,
         };
-        Ok((req, sent_session))
+        Ok((req, sent_session, sent_generation))
     }
 
-    async fn capture_session_id(&self, headers: &BTreeMap<String, String>) {
+    async fn capture_session_id(
+        &self,
+        headers: &BTreeMap<String, String>,
+        target_override: Option<&mut Option<String>>,
+    ) -> Result<(), McpError> {
         if let Some(sid) = find_header_case_insensitive(headers, "mcp-session-id") {
             if !sid.is_empty() {
-                *self.mcp_session_id.lock().await = Some(sid.to_owned());
+                validate_mcp_session_id(sid)?;
+                match target_override {
+                    Some(slot) => *slot = Some(sid.to_owned()),
+                    None => self.session_state.lock().await.session_id = Some(sid.to_owned()),
+                }
             }
         }
+        Ok(())
     }
 
-    async fn post_notification(&self, method: &str, params: Value) -> Result<(), McpError> {
+    async fn post_notification(
+        &self,
+        method: &str,
+        params: Value,
+        init_override: Option<(&mut Option<String>, Option<&str>)>,
+    ) -> Result<(), McpError> {
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         });
-        let (req, _) = self.build_post_request(&payload).await?;
+        let override_for_req = init_override
+            .as_ref()
+            .map(|(slot, ver)| (slot.as_deref(), *ver));
+        let (req, _, _) = self.build_post_request(&payload, override_for_req).await?;
         let resp = self
             .broker
             .execute_http_stream(req)
             .await
             .map_err(McpError::HttpRequest)?;
-        self.capture_session_id(&resp.headers).await;
         if !(200..300).contains(&resp.status) {
             return Err(McpError::HttpBroker(format!(
                 "MCP HTTP endpoint returned status {}",
                 resp.status
             )));
         }
+        let session_target = init_override.map(|(slot, _)| slot);
+        self.capture_session_id(&resp.headers, session_target)
+            .await?;
         Ok(())
     }
 
     async fn post_server_reply_best_effort(&self, reply: &Value) {
-        if let Ok((req, _)) = self.build_post_request(reply).await {
+        if let Ok((req, _, _)) = self.build_post_request(reply, None).await {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort reply to an inbound MCP server request over Streamable HTTP"
@@ -271,16 +350,20 @@ impl StreamableHttpMcpClient {
         method: &str,
         params: Value,
         progress: Option<ProgressReporter>,
+        init_override: Option<(&mut Option<String>, Option<&str>)>,
     ) -> Result<PostOutcome, McpError> {
         let timeout = self.config.request_timeout;
-        tokio::time::timeout(timeout, self.post_rpc_once_inner(method, params, progress))
-            .await
-            .unwrap_or_else(|_elapsed| {
-                Err(McpError::Timeout {
-                    method: method.to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
-                })
+        tokio::time::timeout(
+            timeout,
+            self.post_rpc_once_inner(method, params, progress, init_override),
+        )
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(McpError::Timeout {
+                method: method.to_owned(),
+                timeout_ms: timeout.as_millis() as u64,
             })
+        })
     }
 
     async fn post_rpc_once_inner(
@@ -288,6 +371,7 @@ impl StreamableHttpMcpClient {
         method: &str,
         params: Value,
         progress: Option<ProgressReporter>,
+        init_override: Option<(&mut Option<String>, Option<&str>)>,
     ) -> Result<PostOutcome, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut progress_bridge = progress.map(|reporter| {
@@ -307,24 +391,30 @@ impl StreamableHttpMcpClient {
             "method": method,
             "params": outgoing_params,
         });
-        let (req, sent_session) = self.build_post_request(&payload).await?;
+        let override_for_req = init_override
+            .as_ref()
+            .map(|(slot, ver)| (slot.as_deref(), *ver));
+        let (req, sent_session, sent_generation) =
+            self.build_post_request(&payload, override_for_req).await?;
         let mut resp = self
             .broker
             .execute_http_stream(req)
             .await
             .map_err(McpError::HttpRequest)?;
 
-        self.capture_session_id(&resp.headers).await;
-
         if resp.status == 404 && sent_session.is_some() {
-            return Ok(PostOutcome::StaleSession(
-                "MCP HTTP endpoint returned status 404 for expired Mcp-Session-Id".to_owned(),
-            ));
+            return Ok(PostOutcome::StaleSession {
+                detail: "MCP HTTP endpoint returned status 404 for expired Mcp-Session-Id"
+                    .to_owned(),
+                stale_session_id: sent_session,
+                observed_generation: sent_generation,
+            });
         }
         if matches!(resp.status, 502 | 503) {
             return Ok(PostOutcome::TransientStatus {
                 status: resp.status,
                 detail: format!("MCP HTTP endpoint returned status {}", resp.status),
+                observed_generation: sent_generation,
             });
         }
         if !(200..300).contains(&resp.status) {
@@ -333,6 +423,10 @@ impl StreamableHttpMcpClient {
                 resp.status
             )));
         }
+
+        let session_target = init_override.map(|(slot, _)| slot);
+        self.capture_session_id(&resp.headers, session_target)
+            .await?;
 
         // Determine whether the response is SSE vs JSON using `oms_provider_support::sse`.
         let header_says_sse = is_sse_response(&resp.headers, b"{}");
@@ -510,9 +604,24 @@ impl StreamableHttpMcpClient {
         Ok(matched_result)
     }
 
-    async fn reinitialize_with_backoff(&self) -> Result<(), McpError> {
+    async fn reinitialize_with_backoff(
+        &self,
+        trigger: Option<ReinitTrigger>,
+    ) -> Result<(), McpError> {
         let _guard = self.reconnect_lock.lock().await;
         self.principal.check_active()?;
+
+        if let Some(ref observed) = trigger {
+            let state = self.session_state.lock().await;
+            let generation_advanced = state.generation > observed.observed_generation;
+            let session_rotated = observed.stale_session_id.is_some()
+                && state.session_id.is_some()
+                && state.session_id != observed.stale_session_id;
+            if generation_advanced || session_rotated {
+                return Ok(());
+            }
+        }
+
         let max_attempts = self.config.reconnect_policy.effective_max_attempts();
         if max_attempts == 0 {
             return Err(McpError::TransportClosed(
@@ -530,8 +639,6 @@ impl StreamableHttpMcpClient {
             }
             self.principal.check_active()?;
 
-            *self.mcp_session_id.lock().await = None;
-            *self.negotiated_protocol_version.lock().await = None;
             match self.perform_initialize().await {
                 Ok(_info) => {
                     self.reconnect_count.fetch_add(1, Ordering::SeqCst);
@@ -551,34 +658,51 @@ impl StreamableHttpMcpClient {
         progress: Option<ProgressReporter>,
         idempotent: bool,
     ) -> Result<Value, McpError> {
+        let pre_call_generation = self.session_state.lock().await.generation;
         match self
-            .post_rpc_once(method, params.clone(), progress.clone())
+            .post_rpc_once(method, params.clone(), progress.clone(), None)
             .await
         {
             Ok(PostOutcome::Value(val)) => Ok(val),
-            Ok(PostOutcome::StaleSession(msg)) => {
+            Ok(PostOutcome::StaleSession {
+                detail,
+                stale_session_id,
+                observed_generation,
+            }) => {
                 // HTTP 404 with a sent `Mcp-Session-Id` proves the server rejected the stale
                 // session before executing the request: re-initialize and retry once!
                 if self.config.reconnect_policy.effective_max_attempts() == 0 {
-                    return Err(McpError::HttpBroker(msg));
+                    return Err(McpError::HttpBroker(detail));
                 }
-                self.reinitialize_with_backoff().await?;
-                match self.post_rpc_once(method, params, progress).await? {
+                self.reinitialize_with_backoff(Some(ReinitTrigger {
+                    observed_generation,
+                    stale_session_id,
+                }))
+                .await?;
+                match self.post_rpc_once(method, params, progress, None).await? {
                     PostOutcome::Value(val) => Ok(val),
-                    PostOutcome::StaleSession(err)
+                    PostOutcome::StaleSession { detail: err, .. }
                     | PostOutcome::TransientStatus { detail: err, .. } => {
                         Err(McpError::HttpBroker(err))
                     }
                 }
             }
-            Ok(PostOutcome::TransientStatus { status, detail }) => {
+            Ok(PostOutcome::TransientStatus {
+                status,
+                detail,
+                observed_generation,
+            }) => {
                 if !idempotent || self.config.reconnect_policy.effective_max_attempts() == 0 {
                     return Err(McpError::HttpBroker(format!("{detail} (status {status})")));
                 }
-                self.reinitialize_with_backoff().await?;
-                match self.post_rpc_once(method, params, progress).await? {
+                self.reinitialize_with_backoff(Some(ReinitTrigger {
+                    observed_generation,
+                    stale_session_id: None,
+                }))
+                .await?;
+                match self.post_rpc_once(method, params, progress, None).await? {
                     PostOutcome::Value(val) => Ok(val),
-                    PostOutcome::StaleSession(err)
+                    PostOutcome::StaleSession { detail: err, .. }
                     | PostOutcome::TransientStatus { detail: err, .. } => {
                         Err(McpError::HttpBroker(err))
                     }
@@ -588,10 +712,14 @@ impl StreamableHttpMcpClient {
                 if self.config.reconnect_policy.effective_max_attempts() == 0 {
                     return Err(err);
                 }
-                self.reinitialize_with_backoff().await?;
-                match self.post_rpc_once(method, params, progress).await? {
+                self.reinitialize_with_backoff(Some(ReinitTrigger {
+                    observed_generation: pre_call_generation,
+                    stale_session_id: None,
+                }))
+                .await?;
+                match self.post_rpc_once(method, params, progress, None).await? {
                     PostOutcome::Value(val) => Ok(val),
-                    PostOutcome::StaleSession(msg)
+                    PostOutcome::StaleSession { detail: msg, .. }
                     | PostOutcome::TransientStatus { detail: msg, .. } => {
                         Err(McpError::HttpBroker(msg))
                     }
@@ -649,6 +777,6 @@ impl McpTransportClient for StreamableHttpMcpClient {
     }
 
     async fn reconnect(&self) -> Result<(), McpError> {
-        self.reinitialize_with_backoff().await
+        self.reinitialize_with_backoff(None).await
     }
 }
