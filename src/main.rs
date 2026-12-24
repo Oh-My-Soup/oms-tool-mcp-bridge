@@ -186,6 +186,19 @@ fn prepare_stdio_launch(
             workspace_dir,
             user_config_dir,
         );
+        // Grant read-only access to the working directory when it lies inside the authorized
+        // workspace root so macOS Seatbelt allows `getcwd()` (`open(".", O_RDONLY)` + `F_GETPATH`)
+        // without granting access outside the workspace.
+        if let Some(ws) = workspace_dir {
+            if let (Ok(canon_ws), Ok(canon_dir)) = (
+                std::fs::canonicalize(ws),
+                std::fs::canonicalize(&resolved_dir),
+            ) {
+                if canon_dir.starts_with(&canon_ws) {
+                    policy = policy.with_read_only_path(canon_dir);
+                }
+            }
+        }
         policy = policy.with_working_dir(resolved_dir);
     }
 
