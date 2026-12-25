@@ -3,16 +3,18 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError},
+    time::Duration,
 };
 
 use oms_contracts::{HttpBrokerRequest, RedirectPolicy, SecretHandleId};
 use oms_sdk::HttpCredentialBroker;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::Mutex;
 
+use super::pending::PendingEntry;
 use crate::{
     client::{
-        notifications::{McpNotificationHub, McpProgressBridge},
+        notifications::{McpNotificationHub, parse_progress_notification},
         protocol::McpClientConfig,
         response::extract_jsonrpc_result,
         roots::answer_server_request,
@@ -22,12 +24,6 @@ use crate::{
     error::McpError,
     scope::McpServerPrincipal,
 };
-
-pub(super) struct PendingEntry {
-    pub(super) generation: u64,
-    pub(super) sender: oneshot::Sender<Result<Value, McpError>>,
-    pub(super) progress: Option<McpProgressBridge>,
-}
 
 pub(super) struct LegacySseStreamState {
     /// Monotonically increasing generation assigned to each opened SSE reader task.
@@ -51,7 +47,7 @@ pub(super) struct LegacySseShared {
     pub(super) config: McpClientConfig,
     pub(super) stream_state: StdMutex<LegacySseStreamState>,
     pub(super) mcp_session_id: Mutex<Option<String>>,
-    pub(super) pending: Mutex<HashMap<u64, PendingEntry>>,
+    pub(super) pending: StdMutex<HashMap<u64, PendingEntry>>,
     pub(super) notifications: Arc<McpNotificationHub>,
 }
 
@@ -60,6 +56,10 @@ impl LegacySseShared {
         self.stream_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn lock_pending(&self) -> StdMutexGuard<'_, HashMap<u64, PendingEntry>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[expect(
@@ -72,6 +72,7 @@ impl LegacySseShared {
         url: String,
         headers: BTreeMap<String, String>,
         body: Vec<u8>,
+        timeout: Duration,
     ) -> Result<HttpBrokerRequest, McpError> {
         self.principal.check_active()?;
         let secret_handle = self
@@ -79,6 +80,8 @@ impl LegacySseShared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        // Never send `0`, which the HTTP broker interprets as its default 30-second timeout.
+        let timeout_ms = (timeout.as_millis() as u64).max(1);
         Ok(HttpBrokerRequest {
             method: method.to_owned(),
             url,
@@ -89,7 +92,7 @@ impl LegacySseShared {
             credential_prefix: self.credential_prefix.clone(),
             credential_scope: None,
             redirect_policy: RedirectPolicy::DenyAll,
-            timeout_ms: self.config.request_timeout.as_millis() as u64,
+            timeout_ms,
             lease_epoch: self.epochs.lease_epoch,
             policy_epoch: self.epochs.policy_epoch,
             capability_epoch: self.epochs.capability_epoch,
@@ -113,13 +116,28 @@ impl LegacySseShared {
         if let Some(sid) = self.mcp_session_id.lock().await.clone() {
             headers.insert("mcp-session-id".to_owned(), sid);
         }
-        self.build_broker_request("POST", endpoint_url.to_owned(), headers, body)
+        self.build_broker_request(
+            "POST",
+            endpoint_url.to_owned(),
+            headers,
+            body,
+            self.config.request_timeout,
+        )
     }
 
+    /// Build the long-lived SSE GET request using `sse_stream_idle_timeout` instead of the shorter
+    /// per-call `request_timeout`. If the broker later ends the stream at its response-byte cap,
+    /// the reader tears down the generation and subsequent calls reconnect automatically.
     pub(super) fn build_get_sse_request(&self) -> Result<HttpBrokerRequest, McpError> {
         let mut headers = BTreeMap::new();
         headers.insert("accept".to_owned(), "text/event-stream".to_owned());
-        self.build_broker_request("GET", self.sse_url.clone(), headers, Vec::new())
+        self.build_broker_request(
+            "GET",
+            self.sse_url.clone(),
+            headers,
+            Vec::new(),
+            self.config.sse_stream_idle_timeout,
+        )
     }
 
     pub(super) async fn replace_session_id(
@@ -150,23 +168,27 @@ impl LegacySseShared {
         Ok(())
     }
 
-    pub(super) async fn fail_pending_matching(&self, reason: &str, matches: impl Fn(u64) -> bool) {
-        let mut map = self.pending.lock().await;
-        let stale_ids: Vec<u64> = map
-            .iter()
-            .filter(|(_, entry)| matches(entry.generation))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in stale_ids {
-            if let Some(entry) = map.remove(&id) {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "caller may have already timed out or dropped its receiver"
-                )]
-                let _ = entry
-                    .sender
-                    .send(Err(McpError::TransportClosed(reason.to_owned())));
-            }
+    pub(super) fn fail_pending_matching(&self, reason: &str, matches: impl Fn(u64) -> bool) {
+        let removed: Vec<PendingEntry> = {
+            let mut map = self.lock_pending();
+            let stale_ids: Vec<u64> = map
+                .iter()
+                .filter(|(_, entry)| matches(entry.generation))
+                .map(|(&id, _)| id)
+                .collect();
+            stale_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id))
+                .collect()
+        };
+        for entry in removed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "caller may have already timed out or dropped its receiver"
+            )]
+            let _ = entry
+                .sender
+                .send(Err(McpError::TransportClosed(reason.to_owned())));
         }
     }
 
@@ -201,14 +223,21 @@ impl LegacySseShared {
             if let Some(method_str) = method_val.as_str() {
                 let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
                 if method_str == "notifications/progress" {
-                    let mut map = self.pending.lock().await;
-                    for entry in map.values_mut() {
-                        if entry.generation != generation {
-                            continue;
-                        }
-                        if let Some(bridge) = entry.progress.as_mut() {
-                            if bridge.handle_notification(method_str, &params).await {
-                                break;
+                    if let Some(parsed) = parse_progress_notification(&params) {
+                        let map = self.lock_pending();
+                        for entry in map.values() {
+                            if entry.generation != generation {
+                                continue;
+                            }
+                            if let Some(progress) = &entry.progress {
+                                if progress.token == parsed.token {
+                                    // Non-blocking enqueue so a slow host progress sink can never
+                                    // stall the SSE reader or block sibling RPC calls (`CS-37`).
+                                    if progress.tx.try_send(parsed).is_err() {
+                                        // Bounded channel full or call already finished; drop per CS-37.
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
@@ -222,7 +251,7 @@ impl LegacySseShared {
             return;
         };
         let entry = {
-            let mut map = self.pending.lock().await;
+            let mut map = self.lock_pending();
             if map
                 .get(&id)
                 .is_some_and(|pending| pending.generation == generation)

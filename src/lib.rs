@@ -5,7 +5,7 @@
 //! `structuredContent` mapping, bounded auto-reconnect, lifecycle notifications, per-session
 //! `McpToolScope` isolation, `mcp://<server>/<uri>` resolution, typed prompt execution, and
 //! SSRF-safe OAuth 2.0 / OIDC PKCE + RFC 9728/8414 discovery + `insufficient_scope` step-up
-//! reauthorization for OMS v2 (RFC-0001 v5 §4.3, §4.4 Slot 3, §7.7).
+//! reauthorization for OMS v2 (RFC-0001 v5 §4.3, §4.4 Slot 3).
 
 #![forbid(unsafe_code)]
 
@@ -18,13 +18,11 @@ pub mod oauth;
 pub mod resource_uri;
 pub mod scope;
 
-use std::sync::Arc;
-
 pub use bridged_tool::{McpBridgedCatalog, McpBridgedTool, SharedImageResolver};
 pub use client::{
     DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_PROGRESS_UPDATES_PER_CALL,
     DEFAULT_MAX_RESOURCE_PAYLOAD_BYTES, DEFAULT_MCP_REQUEST_TIMEOUT, DEFAULT_RECONNECT_BASE_DELAY,
-    DEFAULT_RECONNECT_MAX_ATTEMPTS, DEFAULT_RECONNECT_MAX_DELAY,
+    DEFAULT_RECONNECT_MAX_ATTEMPTS, DEFAULT_RECONNECT_MAX_DELAY, DEFAULT_SSE_STREAM_IDLE_TIMEOUT,
     HARD_MAX_PROGRESS_UPDATES_PER_CALL, HARD_MAX_RECONNECT_ATTEMPTS, HARD_MAX_RECONNECT_DELAY,
     HARD_MAX_RESOURCE_PAYLOAD_BYTES, HttpBrokerEpochs, LegacySseMcpClient, MAX_AUTHORIZED_ROOTS,
     MAX_NOTIFICATION_QUEUE, MAX_PROGRESS_MESSAGE_BYTES, MAX_PROMPT_ARGUMENT_NAME_BYTES,
@@ -70,9 +68,6 @@ pub use oauth::{
     rfc9728_metadata_urls, validate_oauth_redirect_uri, validate_oauth_url,
     verify_response_redirect_safety,
 };
-use oms_contracts::{ContractSlot, TrustClass};
-use oms_sdk::{RpcToolServer, Tool, default_handshake_info};
-use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use resource_uri::{
     MAX_MCP_URI_BYTES, MAX_URI_SEGMENTS, MAX_URI_TEMPLATE_EXPRESSIONS, McpResourceUri,
     UriTemplateMatch, expand_uri_template, is_bare_mcp_catalog_uri, match_uri_template,
@@ -94,28 +89,4 @@ pub const MODULE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Embedded `oms-module.toml` manifest for this module.
 pub fn module_manifest_toml() -> &'static str {
     include_str!("../oms-module.toml")
-}
-
-/// Build the RPC [`HandshakeInfo`] advertised by the standalone `oms-tool-mcp-bridge` binary.
-pub fn handshake_info(limits: &WireLimits) -> HandshakeInfo {
-    default_handshake_info(
-        MODULE_ID,
-        MODULE_VERSION,
-        TrustClass::ConfinedNative,
-        &[ContractSlot::Tool],
-        limits,
-    )
-}
-
-/// Build a ready-to-serve [`RpcToolServer`] hosting the supplied bridged MCP tools.
-pub fn build_rpc_server<I>(tools: I) -> RpcToolServer
-where
-    I: IntoIterator<Item = Arc<dyn Tool>>,
-{
-    let limits = WireLimits::default();
-    let mut server = RpcToolServer::new(handshake_info(&limits)).with_limits(limits);
-    for tool in tools {
-        server = server.with_tool(tool);
-    }
-    server
 }

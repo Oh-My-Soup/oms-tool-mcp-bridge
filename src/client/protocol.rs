@@ -29,6 +29,12 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 /// Default per-request MCP JSON-RPC timeout (10 seconds).
 pub const DEFAULT_MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default idle timeout between chunks on a long-lived legacy SSE GET stream (5 minutes).
+///
+/// Kept much longer than [`DEFAULT_MCP_REQUEST_TIMEOUT`] so periodic keepalives (e.g., every 15s)
+/// do not tear down an active legacy SSE session while remaining finite (`CS-37`).
+pub const DEFAULT_SSE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Default hard cap on a single NDJSON line or SSE frame received from an MCP server (1 MiB).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 
@@ -108,6 +114,9 @@ impl McpReconnectPolicy {
 #[derive(Debug, Clone)]
 pub struct McpClientConfig {
     pub request_timeout: Duration,
+    /// Maximum idle time between chunks on a legacy SSE GET stream (clamped to `>= 1ms` so `0`
+    /// never falls back to the HTTP broker's default 30-second timeout).
+    pub sse_stream_idle_timeout: Duration,
     pub max_line_bytes: usize,
     pub client_name: String,
     pub client_version: String,
@@ -130,6 +139,7 @@ impl Default for McpClientConfig {
     fn default() -> Self {
         Self {
             request_timeout: DEFAULT_MCP_REQUEST_TIMEOUT,
+            sse_stream_idle_timeout: DEFAULT_SSE_STREAM_IDLE_TIMEOUT,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             client_name: "oms-tool-mcp-bridge".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -146,6 +156,12 @@ impl McpClientConfig {
     /// Override per-request timeout.
     pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Override the idle timeout between chunks on a long-lived legacy SSE GET stream.
+    pub const fn with_sse_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.sse_stream_idle_timeout = timeout;
         self
     }
 
@@ -212,7 +228,7 @@ fn default_object_schema() -> serde_json::Value {
 
 /// Decoded and SHA-256 content-addressed binary media payload returned by an MCP tool call.
 ///
-/// Redacts raw binary payload bytes in [`fmt::Debug`] (`CS-54`, `CS-56`).
+/// Redacts raw binary payload bytes in [`fmt::Debug`] (`CS-54`, `CS-55`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpMediaPayload {
     pub blob_ref: BlobRef,

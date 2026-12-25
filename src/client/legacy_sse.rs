@@ -3,6 +3,7 @@
 //! [`oms_contracts::RedirectPolicy::DenyAll`], same-origin endpoint verification, bounded SSE framing,
 //! bounded auto-reconnect, `roots/list` scoping, and lifecycle notification routing.
 
+mod pending;
 mod reader;
 mod shared;
 
@@ -19,13 +20,17 @@ use oms_contracts::SecretHandleId;
 use oms_sdk::{HttpCredentialBroker, ProgressReporter};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Mutex, broadcast, oneshot},
+    sync::{Mutex, broadcast, mpsc, oneshot},
     task::JoinHandle,
 };
 
 use self::{
+    pending::{
+        MAX_PENDING_PROGRESS_QUEUE, PendingEntry, PendingGuard, PendingProgressSender,
+        ProgressConsumer, await_rpc_response_with_progress,
+    },
     reader::run_legacy_sse_reader,
-    shared::{LegacySseShared, LegacySseStreamState, PendingEntry},
+    shared::{LegacySseShared, LegacySseStreamState},
 };
 use super::{
     methods::{
@@ -33,8 +38,8 @@ use super::{
         list_all_resources, read_resource_rpc, subscribe_resource_rpc,
     },
     notifications::{
-        McpNotificationHub, McpProgressBridge, McpProgressToken, McpServerNotification,
-        attach_progress_token,
+        HARD_MAX_PROGRESS_UPDATES_PER_CALL, McpNotificationHub, McpProgressToken,
+        McpServerNotification, attach_progress_token,
     },
     prompts::{McpPromptInfo, McpPromptResult},
     protocol::{
@@ -131,7 +136,7 @@ impl LegacySseMcpClient {
                 post_endpoint_url: None,
             }),
             mcp_session_id: Mutex::new(None),
-            pending: Mutex::new(HashMap::new()),
+            pending: StdMutex::new(HashMap::new()),
             notifications: Arc::new(McpNotificationHub::new()),
         });
 
@@ -206,7 +211,7 @@ impl LegacySseMcpClient {
         }
     }
 
-    async fn teardown_generation(&self, generation: u64, reason: &str) {
+    fn teardown_generation(&self, generation: u64, reason: &str) {
         {
             let mut state = self.shared.lock_stream_state();
             if state.active_generation == generation {
@@ -216,8 +221,7 @@ impl LegacySseMcpClient {
         }
         self.abort_reader_task_for_generation(generation);
         self.shared
-            .fail_pending_matching(reason, |entry_gen| entry_gen == generation)
-            .await;
+            .fail_pending_matching(reason, |entry_gen| entry_gen == generation);
     }
 
     fn mark_generation_ready(&self, generation: u64) -> Result<(), McpError> {
@@ -264,8 +268,7 @@ impl LegacySseMcpClient {
         self.shared
             .fail_pending_matching("legacy SSE stream replaced during reconnect", |entry_gen| {
                 entry_gen < generation
-            })
-            .await;
+            });
 
         let (endpoint_tx, endpoint_rx) = oneshot::channel::<Result<String, McpError>>();
         let shared_ref = Arc::clone(&self.shared);
@@ -294,8 +297,7 @@ impl LegacySseMcpClient {
             .and_then(|inner| inner);
 
         if let Err(err) = endpoint_result {
-            self.teardown_generation(generation, "legacy SSE endpoint discovery failed")
-                .await;
+            self.teardown_generation(generation, "legacy SSE endpoint discovery failed");
             return Err(err);
         }
 
@@ -352,8 +354,7 @@ impl LegacySseMcpClient {
         }
         .await;
         if let Err(err) = init_result {
-            self.teardown_generation(generation, "legacy SSE reconnect initialize failed")
-                .await;
+            self.teardown_generation(generation, "legacy SSE reconnect initialize failed");
             return Err(err);
         }
         Ok(())
@@ -447,10 +448,6 @@ impl LegacySseMcpClient {
         Ok(())
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
-    )]
     async fn send_rpc_once(
         &self,
         method: &str,
@@ -464,16 +461,29 @@ impl LegacySseMcpClient {
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let progress_bridge = progress.map(|reporter| {
-            McpProgressBridge::new(
-                McpProgressToken::Number(id),
-                reporter,
-                self.shared.config.max_progress_updates,
-            )
-        });
-        let outgoing_params = match &progress_bridge {
-            Some(bridge) => attach_progress_token(params, bridge.token()),
-            None => params,
+        let max_updates = self
+            .shared
+            .config
+            .max_progress_updates
+            .min(HARD_MAX_PROGRESS_UPDATES_PER_CALL);
+        let (outgoing_params, pending_progress, progress_consumer) = match progress {
+            Some(reporter) => {
+                let token = McpProgressToken::Number(id);
+                let params_with_token = attach_progress_token(params, &token);
+                let queue_cap = max_updates.clamp(1, MAX_PENDING_PROGRESS_QUEUE);
+                let (prog_tx, prog_rx) = mpsc::channel(queue_cap);
+                (
+                    params_with_token,
+                    Some(PendingProgressSender { token, tx: prog_tx }),
+                    Some(ProgressConsumer {
+                        reporter,
+                        rx: prog_rx,
+                        forwarded: 0,
+                        max_updates,
+                    }),
+                )
+            }
+            None => (params, None, None),
         };
         let payload = json!({
             "jsonrpc": "2.0",
@@ -485,9 +495,9 @@ impl LegacySseMcpClient {
         let (tx, rx) = oneshot::channel();
         // Lock ordering: `pending` -> `stream_state` (reader cleanup drops `stream_state` before
         // locking `pending`), eliminating the TOCTOU window between checking connection state and
-        // registering the pending oneshot.
+        // registering the pending oneshot. Both locks are synchronous and never held across await.
         let (generation, endpoint) = {
-            let mut pending = self.shared.pending.lock().await;
+            let mut pending = self.shared.lock_pending();
             let state = self.shared.lock_stream_state();
             let target_gen = match init_generation {
                 Some(explicit_gen) => {
@@ -517,10 +527,14 @@ impl LegacySseMcpClient {
                 PendingEntry {
                     generation: gen_id,
                     sender: tx,
-                    progress: progress_bridge,
+                    progress: pending_progress,
                 },
             );
             (gen_id, endpoint_url)
+        };
+        let _pending_guard = PendingGuard {
+            shared: &self.shared,
+            id,
         };
 
         let post_result: Result<Option<Value>, RpcFailure> = async {
@@ -575,38 +589,19 @@ impl LegacySseMcpClient {
         .await;
 
         match post_result {
-            Ok(Some(value)) => {
-                self.shared.pending.lock().await.remove(&id);
-                return Ok(value);
-            }
+            Ok(Some(value)) => return Ok(value),
             Ok(None) => {}
-            Err(failure) => {
-                self.shared.pending.lock().await.remove(&id);
-                return Err(failure);
-            }
+            Err(failure) => return Err(failure),
         }
 
-        let timeout = self.shared.config.request_timeout;
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(error))) => Err(RpcFailure::sent(error, generation)),
-            Ok(Err(_closed)) => Err(RpcFailure::sent(
-                McpError::TransportClosed(format!(
-                    "legacy SSE stream closed while awaiting `{method}` response"
-                )),
-                generation,
-            )),
-            Err(_elapsed) => {
-                self.shared.pending.lock().await.remove(&id);
-                Err(RpcFailure::sent(
-                    McpError::Timeout {
-                        method: method.to_owned(),
-                        timeout_ms: timeout.as_millis() as u64,
-                    },
-                    generation,
-                ))
-            }
-        }
+        await_rpc_response_with_progress(
+            method,
+            generation,
+            self.shared.config.request_timeout,
+            rx,
+            progress_consumer,
+        )
+        .await
     }
 
     async fn send_rpc(

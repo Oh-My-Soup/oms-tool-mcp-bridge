@@ -7,7 +7,8 @@
 //!   When disabled, project entries are never parsed, merged, or allowed to shadow user entries.
 //! - Config files are read through [`oms_platform_fs_safe::ConfinedRoot`] with explicit byte caps
 //!   ([`MAX_MCP_CONFIG_BYTES`]), rejecting symlinks escaping the config root (`CS-34`, `CS-37`).
-//! - Environment variable values and HTTP headers are redacted in [`fmt::Debug`] (`CS-54`, `CS-56`).
+//! - Environment variable values, stdio command/arguments/cwd, and HTTP headers/URL secrets are
+//!   redacted in [`fmt::Debug`] (`CS-54`, `CS-55`).
 
 mod env_refs;
 mod parser;
@@ -60,8 +61,8 @@ pub enum McpConfigScope {
 
 /// Transport-specific configuration parsed from an MCP server entry.
 ///
-/// Redacts `env` and `headers` values in [`fmt::Debug`] so credentials never leak into logs
-/// (`CS-54`, `CS-56`).
+/// Redacts `command`, `args`, `env`, `cwd`, URL secrets, and `headers` values in [`fmt::Debug`]
+/// so expanded credentials never leak into logs (`CS-54`, `CS-55`).
 #[derive(Clone, PartialEq, Eq)]
 pub enum McpTransportConfig {
     /// Local subprocess speaking NDJSON JSON-RPC 2.0 over stdin/stdout.
@@ -87,19 +88,20 @@ impl fmt::Debug for McpTransportConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stdio {
-                command,
+                command: _,
                 args,
                 env,
                 cwd,
             } => {
                 let redacted_env: BTreeMap<&str, &str> =
                     env.keys().map(|key| (key.as_str(), "[REDACTED]")).collect();
+                let redacted_cwd = cwd.as_ref().map(|_| "[REDACTED]");
                 formatter
                     .debug_struct("Stdio")
-                    .field("command", command)
-                    .field("args", args)
+                    .field("command", &"[REDACTED]")
+                    .field("arg_count", &args.len())
                     .field("env", &redacted_env)
-                    .field("cwd", cwd)
+                    .field("cwd", &redacted_cwd)
                     .finish()
             }
             Self::StreamableHttp { url, headers } => {
@@ -132,7 +134,7 @@ impl fmt::Debug for McpTransportConfig {
 
 /// Redact URL userinfo, non-root path, query string, and fragment so credentials expanded into
 /// HTTP/SSE URLs (including path-embedded tokens such as `https://host/mcp/${TOKEN}`) never leak
-/// into [`fmt::Debug`] output (`CS-54`, `CS-56`).
+/// into [`fmt::Debug`] output (`CS-54`, `CS-55`).
 fn redact_url_for_debug(raw: &str) -> String {
     let Ok(parsed) = Url::parse(raw) else {
         return "[REDACTED]".to_owned();

@@ -249,11 +249,41 @@ pub(super) fn parse_call_result(result: Value, max_media_bytes: usize) -> McpCal
     McpCallResult {
         content,
         is_error,
-        raw_json: result,
+        raw_json: strip_raw_media_payloads(result),
         structured_content,
         artifacts,
         media_payloads,
     }
+}
+
+/// Remove raw base64 media payloads (`image`/`audio` `data` and embedded `resource.blob`) from
+/// the preserved JSON result so multi-megabyte base64 strings are never duplicated into session
+/// transcripts via `details_json.raw`.
+fn strip_raw_media_payloads(mut raw: Value) -> Value {
+    let Some(items) = raw.get_mut("content").and_then(Value::as_array_mut) else {
+        return raw;
+    };
+    for item in items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("image" | "audio") => {
+                if obj.remove("data").is_some() {
+                    obj.insert("data_omitted".to_owned(), Value::Bool(true));
+                }
+            }
+            Some("resource") => {
+                if let Some(res_obj) = obj.get_mut("resource").and_then(Value::as_object_mut) {
+                    if res_obj.remove("blob").is_some() {
+                        res_obj.insert("blob_omitted".to_owned(), Value::Bool(true));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    raw
 }
 
 fn map_image_item(

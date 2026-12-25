@@ -1,14 +1,12 @@
-//! Integration tests for standalone `bin/oms-tool-mcp-bridge`, `.mcp.json` discovery & consent
-//! gate (`R13`), confined stdio rich media / `structuredContent`, bounded `notifications/progress`,
-//! `notifications/tools/list_changed` catalog refresh, `roots/list` scoping, and bounded
-//! auto-reconnect.
+//! Integration tests for `.mcp.json` discovery & consent gate, confined stdio rich media /
+//! `structuredContent`, bounded `notifications/progress`, `notifications/tools/list_changed`
+//! catalog refresh, `roots/list` scoping, and bounded auto-reconnect.
 
 #![forbid(unsafe_code)]
 
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -16,33 +14,25 @@ use std::{
 use async_trait::async_trait;
 use oms_confinement::{ConfinementPolicy, probe_confinement_support, process_is_running};
 use oms_contracts::{
-    AuthorizationDomain, BranchId, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId,
-    ModuleManifest, RelativeResourcePath, SessionId, ToolInvocation, ToolProgressUpdate,
-    TrustClass, TurnId,
+    AuthorizationDomain, BranchId, ContentBlock, LogicalCallId, SessionId, ToolInvocation,
+    ToolProgressUpdate, TurnId,
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_provider_support::media::{InMemoryImagePayloadResolver, resolve_and_encode_image_ref};
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, ProgressReporter, ProgressSink, RpcToolClient, SdkError,
-    Tool, ToolExecutionContext, default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, ProgressSink, SdkError, Tool,
+    ToolExecutionContext,
 };
 use oms_tool_mcp_bridge::{
-    MAX_MCP_SERVERS, MODULE_ID, MODULE_VERSION, McpAuthorizedRoot, McpBridgedCatalog,
-    McpClientConfig, McpConfigScope, McpDiscoveryOptions, McpError, McpReconnectPolicy,
-    McpServerPrincipal, McpTransportClient, StdioMcpClient, discover_mcp_configs,
-    discover_mcp_configs_with_options, module_manifest_toml, parse_mcp_config_str,
+    MAX_MCP_SERVERS, McpAuthorizedRoot, McpBridgedCatalog, McpClientConfig, McpConfigScope,
+    McpDiscoveryOptions, McpError, McpReconnectPolicy, McpServerPrincipal, McpTransportClient,
+    StdioMcpClient, discover_mcp_configs, discover_mcp_configs_with_options, parse_mcp_config_str,
 };
-use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use tokio::process::Command;
 
 fn mock_mcp_server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_mcp_server"))
-}
-
-fn standalone_bridge_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-mcp-bridge"))
 }
 
 fn no_sandbox() -> bool {
@@ -141,160 +131,6 @@ async fn wait_until_pid_gone(pid: u32) -> bool {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     !process_is_running(pid)
-}
-
-#[tokio::test]
-async fn standalone_binary_matches_manifest_and_enforces_project_consent_gate() {
-    let manifest = ModuleManifest::from_toml_str(module_manifest_toml()).unwrap();
-    assert_eq!(
-        manifest
-            .entrypoint
-            .as_ref()
-            .map(RelativeResourcePath::as_str),
-        Some("bin/oms-tool-mcp-bridge")
-    );
-
-    let limits = WireLimits::default();
-    let host_info = default_handshake_info(
-        "oms/test-host",
-        "0.1.0",
-        TrustClass::TrustedStatic,
-        &[ContractSlot::Tool],
-        &limits,
-    );
-
-    // Default launch with zero config dirs completes RPC handshake cleanly with 0 tools.
-    let mut bare_child = Command::new(standalone_bridge_bin())
-        .arg("--connection-epoch")
-        .arg("3")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn bare oms-tool-mcp-bridge");
-
-    let bare_client = RpcToolClient::from_child(
-        &mut bare_child,
-        ConnectionEpoch::new(3),
-        host_info.clone(),
-        Arc::new(DenyAllHostCapProxy::new("host")),
-        limits.clone(),
-        WireDeadlines::default(),
-    )
-    .await
-    .expect("RPC handshake with bare standalone binary must succeed");
-    bare_client
-        .verify_identity(MODULE_ID, MODULE_VERSION, TrustClass::ConfinedNative)
-        .expect("standalone binary identity must match oms-module.toml");
-    assert_eq!(bare_client.list_tools().await.unwrap(), []);
-    drop(bare_client);
-    let status = bare_child.wait().await.expect("bare child exits on EOF");
-    assert!(status.success(), "bare standalone binary exit: {status}");
-
-    if no_sandbox() {
-        return;
-    }
-
-    let workspace = tempdir().unwrap();
-    let mcp_json = json!({
-        "mcpServers": {
-            "mock-srv": {
-                "type": "stdio",
-                "command": mock_mcp_server_bin().to_string_lossy().to_string(),
-                "args": []
-            }
-        }
-    });
-    fs::write(
-        workspace.path().join(".mcp.json"),
-        serde_json::to_string_pretty(&mcp_json).unwrap(),
-    )
-    .unwrap();
-
-    // `--workspace-dir` WITHOUT `--enable-project-config` fails closed (0 tools).
-    let mut unconsented_child = Command::new(standalone_bridge_bin())
-        .arg("--connection-epoch=4")
-        .arg("--workspace-dir")
-        .arg(workspace.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn unconsented oms-tool-mcp-bridge");
-
-    let unconsented_client = RpcToolClient::from_child(
-        &mut unconsented_child,
-        ConnectionEpoch::new(4),
-        host_info.clone(),
-        Arc::new(DenyAllHostCapProxy::new("host")),
-        limits.clone(),
-        WireDeadlines::default(),
-    )
-    .await
-    .expect("unconsented RPC handshake succeeds");
-    assert_eq!(
-        unconsented_client.list_tools().await.unwrap(),
-        [],
-        "project .mcp.json must stay blocked without --enable-project-config"
-    );
-    drop(unconsented_client);
-    let status = unconsented_child
-        .wait()
-        .await
-        .expect("unconsented child exits cleanly on EOF");
-    assert!(status.success(), "unconsented binary exit: {status}");
-
-    // `--workspace-dir` WITH `--enable-project-config` exposes & invokes bridged tools.
-    let mut consented_child = Command::new(standalone_bridge_bin())
-        .arg("--connection-epoch=5")
-        .arg("--session-id=17")
-        .arg("--workspace-dir")
-        .arg(workspace.path())
-        .arg("--enable-project-config")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn consented oms-tool-mcp-bridge");
-
-    let consented_client = RpcToolClient::from_child(
-        &mut consented_child,
-        ConnectionEpoch::new(5),
-        host_info,
-        Arc::new(DenyAllHostCapProxy::new("host")),
-        limits,
-        WireDeadlines::default(),
-    )
-    .await
-    .expect("consented RPC handshake succeeds");
-
-    let tools = consented_client.list_tools().await.unwrap();
-    let tool_ids: Vec<&str> = tools.iter().map(|desc| desc.tool_id.as_str()).collect();
-    assert_eq!(tool_ids, ["mcp__mock-srv__add", "mcp__mock-srv__echo"]);
-
-    let output = consented_client
-        .invoke_tool(make_invocation(
-            SessionId::new(17),
-            101,
-            "mcp__mock-srv__echo",
-            json!({ "message": "from-standalone-binary" }),
-        ))
-        .await
-        .expect("bridged tool invoke via standalone RPC binary must succeed");
-    assert!(!output.is_error);
-    assert_eq!(
-        output.content_blocks,
-        vec![ContentBlock::Text {
-            text: "echo:from-standalone-binary".to_owned(),
-        }]
-    );
-
-    drop(consented_client);
-    let status = consented_child
-        .wait()
-        .await
-        .expect("consented child exits cleanly on EOF");
-    assert!(status.success(), "consented binary exit: {status}");
 }
 
 #[test]
@@ -936,128 +772,132 @@ fn unconsented_workspace_symlink_oms_does_not_break_user_discovery() {
     assert_eq!(discovered.skipped_project_configs, [] as [PathBuf; 0]);
 }
 
+#[test]
+fn stdio_debug_redacts_command_args_env_and_cwd_secrets() {
+    let parsed = parse_mcp_config_str(
+        r#"{
+            "mcpServers": {
+                "secret-stdio": {
+                    "type": "stdio",
+                    "command": "/opt/${CMD_SECRET}/mcp-server",
+                    "args": ["--token", "${ARG_SECRET}"],
+                    "env": { "API_KEY": "${ENV_SECRET}" },
+                    "cwd": "/srv/${CWD_SECRET}/work"
+                }
+            }
+        }"#,
+        McpConfigScope::User,
+        Path::new("mcp.json"),
+    )
+    .unwrap();
+
+    let resolved = parsed
+        .servers
+        .get("secret-stdio")
+        .unwrap()
+        .resolve_env_refs(|key| match key {
+            "CMD_SECRET" => Some("cmd-tok-111".to_owned()),
+            "ARG_SECRET" => Some("arg-tok-222".to_owned()),
+            "ENV_SECRET" => Some("env-tok-333".to_owned()),
+            "CWD_SECRET" => Some("cwd-tok-444".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+
+    let rendered = format!("{resolved:?}");
+    for leaked in [
+        "cmd-tok-111",
+        "arg-tok-222",
+        "env-tok-333",
+        "cwd-tok-444",
+        "--token",
+    ] {
+        assert!(
+            !rendered.contains(leaked),
+            "Stdio Debug leaked `{leaked}`: {rendered}"
+        );
+    }
+    assert!(
+        rendered.contains("arg_count: 2"),
+        "Stdio Debug should expose arg_count: {rendered}"
+    );
+    assert!(
+        rendered.contains("command: \"[REDACTED]\""),
+        "Stdio Debug should redact command: {rendered}"
+    );
+    assert!(
+        rendered.contains("cwd: Some(\"[REDACTED]\")"),
+        "Stdio Debug should redact cwd: {rendered}"
+    );
+}
+
 #[tokio::test]
-async fn standalone_binary_expands_env_defaults_forwards_env_cwd_and_fails_on_unresolved_vars() {
+async fn bridged_tool_omits_image_refs_without_resolver_and_strips_raw_base64() {
     if no_sandbox() {
         return;
     }
 
-    let limits = WireLimits::default();
-    let host_info = default_handshake_info(
-        "oms/test-host",
-        "0.1.0",
-        TrustClass::TrustedStatic,
-        &[ContractSlot::Tool],
-        &limits,
+    let session_id = SessionId::new(93);
+    let principal = make_stdio_principal("no-res-srv", session_id, "domain-no-res", true);
+    let policy = ConfinementPolicy::new(mock_mcp_server_bin(), "domain-no-res");
+    let client = Arc::new(
+        StdioMcpClient::spawn_confined(
+            Arc::clone(&principal),
+            policy,
+            ["--extended-tools"],
+            McpClientConfig::default(),
+        )
+        .await
+        .expect("spawn extended mock server"),
     );
 
-    // 1. Standalone binary expands `${VAR:-default}` and forwards `env` (and `cwd` on Unix).
-    let workspace = tempdir().unwrap();
-    let sub_cwd = workspace.path().join("work-subdir");
-    fs::create_dir(&sub_cwd).unwrap();
-    let mock_bin_str = mock_mcp_server_bin().to_string_lossy().to_string();
-
-    let mut srv_entry = json!({
-        "type": "stdio",
-        "command": format!("${{MOCK_BIN:-{mock_bin_str}}}"),
-        "args": ["${EXT_FLAG:---extended-tools}"],
-        "env": {
-            "BRIDGE_TEST_ENV": "${BRIDGE_VAL:-expanded-from-default}"
-        }
-    });
-    if cfg!(unix) {
-        srv_entry["cwd"] = json!("${SUB_CWD:-work-subdir}");
-    }
-    fs::write(
-        workspace.path().join(".mcp.json"),
-        serde_json::to_string_pretty(&json!({
-            "mcpServers": {
-                "env-srv": srv_entry
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mut child = Command::new(standalone_bridge_bin())
-        .arg("--connection-epoch=6")
-        .arg("--session-id=21")
-        .arg("--workspace-dir")
-        .arg(workspace.path())
-        .arg("--enable-project-config")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn standalone bridge with env/cwd config");
-
-    let rpc_client = RpcToolClient::from_child(
-        &mut child,
-        ConnectionEpoch::new(6),
-        host_info,
-        Arc::new(DenyAllHostCapProxy::new("host")),
-        limits,
-        WireDeadlines::default(),
-    )
-    .await
-    .expect("RPC handshake with env/cwd standalone binary must succeed");
-
-    let inspected = rpc_client
-        .invoke_tool(make_invocation(
-            SessionId::new(21),
-            1,
-            "mcp__env-srv__inspect_process",
-            json!({ "env_key": "BRIDGE_TEST_ENV" }),
-        ))
+    // Without an attached `SharedImageResolver`, no dangling `ImageRef`/`ArtifactRef` or
+    // `ToolArtifact` is emitted and raw base64 is stripped from `details_json.raw`.
+    let catalog = McpBridgedCatalog::connect(client.clone())
         .await
-        .expect("inspect_process must succeed");
-    assert_eq!(
-        inspected.details_json["structured_content"]["env"],
-        json!("expanded-from-default")
-    );
-    if cfg!(unix) {
-        let reported_cwd = inspected.details_json["structured_content"]["cwd"]
-            .as_str()
-            .expect("cwd string reported");
-        let canonical_expected = fs::canonicalize(&sub_cwd).unwrap();
-        let canonical_reported = fs::canonicalize(reported_cwd).unwrap();
-        assert_eq!(canonical_reported, canonical_expected);
-    }
-
-    drop(rpc_client);
-    let status = child.wait().await.expect("standalone binary exits");
-    assert!(status.success(), "standalone binary exit: {status}");
-
-    // 2. Unresolved `${VAR}` without default fails closed with non-zero exit (never passes literal).
-    let bad_workspace = tempdir().unwrap();
-    fs::write(
-        bad_workspace.path().join(".mcp.json"),
-        serde_json::to_string_pretty(&json!({
-            "mcpServers": {
-                "unresolved-srv": {
-                    "type": "stdio",
-                    "command": mock_bin_str,
-                    "args": ["${REQUIRED_BUT_MISSING}"]
-                }
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let output = Command::new(standalone_bridge_bin())
-        .arg("--connection-epoch=7")
-        .arg("--workspace-dir")
-        .arg(bad_workspace.path())
-        .arg("--enable-project-config")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .expect("connect catalog without image resolver");
+    let rich_tool = catalog
+        .get("mcp__no-res-srv__rich_result")
         .await
-        .expect("run standalone binary with unresolved var");
+        .unwrap()
+        .expect("rich_result tool registered");
+    let out = rich_tool
+        .execute(
+            make_invocation(session_id, 1, "mcp__no-res-srv__rich_result", json!({})),
+            make_ctx_with_sink(1, Arc::new(RecordingProgressSink::new())),
+        )
+        .await
+        .unwrap();
+
     assert!(
-        !output.status.success(),
-        "standalone binary must fail closed on unresolved env var"
+        out.artifacts.is_empty(),
+        "must not emit unstored artifacts when no blob store is attached: {:?}",
+        out.artifacts
     );
+    assert!(
+        !out.content_blocks.iter().any(|block| matches!(
+            block,
+            ContentBlock::ImageRef { .. } | ContentBlock::ArtifactRef { .. }
+        )),
+        "must not emit dangling ImageRef/ArtifactRef without a resolver: {:?}",
+        out.content_blocks
+    );
+    assert!(
+        out.content_blocks.iter().any(
+            |block| matches!(block, ContentBlock::Text { text } if text.contains("image/png") && text.contains("omitted"))
+        ),
+        "expected text omission notice for image/png: {:?}",
+        out.content_blocks
+    );
+    let raw_str = out.details_json["raw"].to_string();
+    assert!(
+        raw_str.contains("\"data_omitted\":true"),
+        "expected raw base64 data to be stripped from details_json.raw: {raw_str}"
+    );
+    assert!(
+        !raw_str.contains("iVBORw0KGgo"),
+        "raw base64 image bytes must not be stored in details_json.raw: {raw_str}"
+    );
+
+    client.kill_child().await.unwrap();
 }

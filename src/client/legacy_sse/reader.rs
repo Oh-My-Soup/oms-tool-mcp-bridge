@@ -80,11 +80,9 @@ pub(super) async fn run_legacy_sse_reader(
                     reason = "connect caller may have already timed out"
                 )]
                 let _ = sender.send(Err(err));
-                shared
-                    .fail_pending_matching("legacy SSE connection failed", |entry_gen| {
-                        entry_gen == generation
-                    })
-                    .await;
+                shared.fail_pending_matching("legacy SSE connection failed", |entry_gen| {
+                    entry_gen == generation
+                });
                 return;
             }
             format!("legacy SSE stream error: {err}")
@@ -99,9 +97,7 @@ pub(super) async fn run_legacy_sse_reader(
             "legacy SSE stream ended before receiving `endpoint` event".to_owned(),
         )));
     }
-    shared
-        .fail_pending_matching(&close_reason, |entry_gen| entry_gen == generation)
-        .await;
+    shared.fail_pending_matching(&close_reason, |entry_gen| entry_gen == generation);
 }
 
 async fn handle_legacy_sse_frame(
@@ -133,6 +129,10 @@ async fn handle_legacy_sse_frame(
                 ));
             }
         }
+        return Ok(());
+    }
+
+    if !matches!(event_name, None | Some("message")) {
         return Ok(());
     }
 

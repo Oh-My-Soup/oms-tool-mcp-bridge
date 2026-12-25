@@ -1340,3 +1340,300 @@ async fn http_and_legacy_sse_reject_malformed_or_oversized_session_id_headers() 
         );
     }
 }
+
+/// Mock broker enforcing `HttpBrokerRequest::timeout_ms` as an inter-chunk idle deadline on
+/// legacy SSE streams (mirroring `ScopedHttpCredentialBroker` streaming semantics).
+struct IdleTimeoutEnforcingLegacyBroker {
+    seen_get_timeouts: Mutex<Vec<u64>>,
+    seen_post_timeouts: Mutex<Vec<u64>>,
+    source_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    stream_opens: AtomicUsize,
+}
+
+impl IdleTimeoutEnforcingLegacyBroker {
+    fn new() -> Self {
+        Self {
+            seen_get_timeouts: Mutex::new(Vec::new()),
+            seen_post_timeouts: Mutex::new(Vec::new()),
+            source_tx: Mutex::new(None),
+            stream_opens: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for IdleTimeoutEnforcingLegacyBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.seen_post_timeouts.lock().unwrap().push(req.timeout_ms);
+        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let id = parsed.get("id").cloned();
+
+        let source_tx = self.source_tx.lock().unwrap().clone();
+        if let Some(tx) = source_tx {
+            match method {
+                "initialize" => {
+                    let event = format!(
+                        "event: message\ndata: {}\n\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "serverInfo": { "name": "idle-sse", "version": "1.0.0" }
+                            }
+                        })
+                    );
+                    drop(tx.send(event.into_bytes()).await);
+                }
+                "tools/call" => {
+                    let tool_name = parsed
+                        .pointer("/params/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let token = parsed
+                        .pointer("/params/_meta/progressToken")
+                        .cloned()
+                        .unwrap_or(json!(0));
+                    if tool_name == "stalled_progress" {
+                        let events = format!(
+                            concat!(
+                                "event: heartbeat\ndata: still working\n\n",
+                                "event: message\ndata: {}\n\n",
+                                "event: message\ndata: {}\n\n"
+                            ),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": token,
+                                    "progress": 1,
+                                    "total": 2,
+                                    "message": "slow sink test"
+                                }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": token,
+                                    "progress": 2,
+                                    "total": 2,
+                                    "message": "second update"
+                                }
+                            })
+                        );
+                        drop(tx.send(events.into_bytes()).await);
+                    } else {
+                        let event = format!(
+                            "event: heartbeat\ndata: alive\n\nevent: message\ndata: {}\n\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": "fast-ok" }],
+                                    "isError": false
+                                }
+                            })
+                        );
+                        drop(tx.send(event.into_bytes()).await);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(HttpBrokerResponse {
+            status: 202,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let idle_ms = if req.timeout_ms == 0 {
+            30_000
+        } else {
+            req.timeout_ms
+        };
+        self.seen_get_timeouts.lock().unwrap().push(req.timeout_ms);
+        self.stream_opens.fetch_add(1, Ordering::SeqCst);
+
+        let (src_tx, mut src_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (out_tx, out_rx) = mpsc::channel::<Result<Vec<u8>, SdkError>>(32);
+        src_tx
+            .send(b"event: endpoint\ndata: /messages\n\n".to_vec())
+            .await
+            .unwrap();
+        *self.source_tx.lock().unwrap() = Some(src_tx);
+
+        tokio::spawn(async move {
+            let idle_dur = Duration::from_millis(idle_ms);
+            while let Ok(Some(bytes)) = tokio::time::timeout(idle_dur, src_rx.recv()).await {
+                if out_tx.send(Ok(bytes)).await.is_err() {
+                    return;
+                }
+            }
+            drop(
+                out_tx
+                    .send(Err(SdkError::Internal(
+                        "SSE stream chunk idle timeout".to_owned(),
+                    )))
+                    .await,
+            );
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), "text/event-stream".to_owned());
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: out_rx,
+        })
+    }
+}
+
+#[tokio::test]
+async fn legacy_sse_stream_uses_idle_timeout_independent_of_request_timeout() {
+    let principal = make_http_principal("idle-sse", SessionId::new(89), "domain-idle-sse", false);
+    let broker = Arc::new(IdleTimeoutEnforcingLegacyBroker::new());
+
+    let config = McpClientConfig::default()
+        .with_request_timeout(Duration::from_millis(80))
+        .with_sse_stream_idle_timeout(Duration::from_millis(600))
+        .with_reconnect_policy(McpReconnectPolicy::disabled());
+
+    let client = LegacySseMcpClient::connect(
+        principal,
+        "https://mcp.example.test/sse",
+        broker.clone(),
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        config,
+    )
+    .await
+    .expect("Legacy SSE connect must succeed");
+
+    assert_eq!(
+        *broker.seen_get_timeouts.lock().unwrap(),
+        vec![600],
+        "GET SSE stream must carry sse_stream_idle_timeout, not request_timeout"
+    );
+    assert!(
+        broker
+            .seen_post_timeouts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&ms| ms == 80),
+        "POST requests must carry per-call request_timeout"
+    );
+
+    // Stay idle longer than `request_timeout` (80ms) but shorter than `sse_stream_idle_timeout` (600ms).
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    // Stream remains alive without reconnect, and non-`message` heartbeat events are ignored.
+    let res = client.call_tool("fast", json!({})).await.unwrap();
+    assert_eq!(
+        res.content,
+        vec![ContentBlock::Text {
+            text: "fast-ok".to_owned(),
+        }]
+    );
+    assert_eq!(client.reconnect_count(), 0);
+    assert_eq!(broker.stream_opens.load(Ordering::SeqCst), 1);
+}
+
+struct StalledProgressSink {
+    entered: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl ProgressSink for StalledProgressSink {
+    async fn report(&self, _update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        self.entered.notify_waiters();
+        std::future::pending::<Result<(), SdkError>>().await
+    }
+}
+
+#[tokio::test]
+async fn legacy_sse_stalled_progress_sink_does_not_block_reader_or_sibling_calls() {
+    let principal = make_http_principal("prog-sse", SessionId::new(90), "domain-prog-sse", false);
+    let broker = Arc::new(IdleTimeoutEnforcingLegacyBroker::new());
+
+    let config = McpClientConfig::default()
+        .with_request_timeout(Duration::from_millis(200))
+        .with_sse_stream_idle_timeout(Duration::from_secs(5))
+        .with_reconnect_policy(McpReconnectPolicy::disabled());
+
+    let client = Arc::new(
+        LegacySseMcpClient::connect(
+            principal,
+            "https://mcp.example.test/sse",
+            broker.clone(),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            config,
+        )
+        .await
+        .expect("connect succeeds"),
+    );
+
+    let stalled_sink = Arc::new(StalledProgressSink {
+        entered: tokio::sync::Notify::new(),
+    });
+    let entered_wait = stalled_sink.entered.notified();
+    let stalled_sink_clone = Arc::clone(&stalled_sink);
+    let stalled_reporter = ProgressReporter::new(LogicalCallId::new(501), stalled_sink_clone);
+
+    let slow_client = Arc::clone(&client);
+    let slow_task = tokio::spawn(async move {
+        slow_client
+            .call_tool_with_progress("stalled_progress", json!({}), Some(stalled_reporter))
+            .await
+    });
+
+    // Wait until the slow call is actively blocked inside its stalled progress sink.
+    tokio::time::timeout(Duration::from_secs(2), entered_wait)
+        .await
+        .expect("stalled sink must be invoked by caller task");
+
+    // A concurrent sibling RPC on the same client must register and complete immediately while
+    // the slow call's progress sink is stalled.
+    let fast_res = tokio::time::timeout(
+        Duration::from_millis(120),
+        client.call_tool("fast", json!({})),
+    )
+    .await
+    .expect("sibling call must not be blocked by stalled progress reporter")
+    .expect("sibling call must succeed");
+    assert_eq!(
+        fast_res.content,
+        vec![ContentBlock::Text {
+            text: "fast-ok".to_owned(),
+        }]
+    );
+
+    // The slow call must still terminate on its own `request_timeout` despite the stalled sink.
+    let slow_err = tokio::time::timeout(Duration::from_secs(2), slow_task)
+        .await
+        .expect("slow call must not hang past timeout")
+        .expect("task joins cleanly")
+        .expect_err("slow call should time out");
+    assert!(
+        matches!(slow_err, McpError::Timeout { .. }),
+        "expected Timeout for stalled progress call, got {slow_err:?}"
+    );
+}
