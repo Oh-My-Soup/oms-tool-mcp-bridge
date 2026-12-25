@@ -1,7 +1,7 @@
 //! MCP protocol types, reconnect policy, validated media payloads, and the client interface
 //! implemented by Stdio, Streamable HTTP, and Legacy SSE transports.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{BlobRef, ContentBlock, ContentDigest, ToolArtifact};
@@ -14,6 +14,11 @@ use tokio::sync::broadcast;
 
 use super::{
     notifications::{DEFAULT_MAX_PROGRESS_UPDATES_PER_CALL, McpServerNotification},
+    prompts::{McpPromptInfo, McpPromptResult},
+    resources::{
+        DEFAULT_MAX_RESOURCE_PAYLOAD_BYTES, HARD_MAX_RESOURCE_PAYLOAD_BYTES, McpResourceInfo,
+        McpResourceReadResult, McpResourceTemplateInfo, McpServerCapabilities,
+    },
     roots::McpAuthorizedRoot,
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
@@ -114,6 +119,9 @@ pub struct McpClientConfig {
     /// Maximum decoded byte size accepted for inline MCP media payloads (clamped to
     /// [`MAX_INLINE_IMAGE_BYTES`]).
     pub max_media_bytes: usize,
+    /// Maximum decoded byte size accepted for `resources/read` payloads (clamped to
+    /// [`HARD_MAX_RESOURCE_PAYLOAD_BYTES`]).
+    pub max_resource_bytes: usize,
     /// Maximum `notifications/progress` updates forwarded per tool call.
     pub max_progress_updates: usize,
 }
@@ -128,6 +136,7 @@ impl Default for McpClientConfig {
             authorized_roots: Vec::new(),
             reconnect_policy: McpReconnectPolicy::default(),
             max_media_bytes: MAX_INLINE_IMAGE_BYTES,
+            max_resource_bytes: DEFAULT_MAX_RESOURCE_PAYLOAD_BYTES,
             max_progress_updates: DEFAULT_MAX_PROGRESS_UPDATES_PER_CALL,
         }
     }
@@ -162,6 +171,13 @@ impl McpClientConfig {
     /// [`MAX_INLINE_IMAGE_BYTES`]).
     pub fn with_max_media_bytes(mut self, max_bytes: usize) -> Self {
         self.max_media_bytes = max_bytes.min(MAX_INLINE_IMAGE_BYTES);
+        self
+    }
+
+    /// Configure maximum decoded byte size for `resources/read` payloads (clamped to
+    /// [`HARD_MAX_RESOURCE_PAYLOAD_BYTES`]).
+    pub fn with_max_resource_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_resource_bytes = max_bytes.clamp(1, HARD_MAX_RESOURCE_PAYLOAD_BYTES);
         self
     }
 
@@ -261,6 +277,11 @@ pub trait McpTransportClient: Send + Sync {
     /// Server metadata negotiated during `initialize`.
     fn server_info(&self) -> &McpServerInfo;
 
+    /// Server capabilities negotiated during `initialize`.
+    fn server_capabilities(&self) -> McpServerCapabilities {
+        McpServerCapabilities::default()
+    }
+
     /// Call MCP `tools/list`.
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError>;
 
@@ -283,13 +304,86 @@ pub trait McpTransportClient: Send + Sync {
         self.call_tool(name, arguments).await
     }
 
+    /// Call MCP `resources/list` across all bounded cursor pages.
+    async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        Err(McpError::Protocol(
+            "resources/list is not supported by this MCP transport".to_owned(),
+        ))
+    }
+
+    /// Call MCP `resources/templates/list` across all bounded cursor pages.
+    ///
+    /// Returns an empty list if the server responds with JSON-RPC `-32601` (Method not found).
+    async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplateInfo>, McpError> {
+        Err(McpError::Protocol(
+            "resources/templates/list is not supported by this MCP transport".to_owned(),
+        ))
+    }
+
+    /// Call MCP `resources/read` for `uri`, enforcing bounded payload sizes (`CS-37`).
+    async fn read_resource(&self, uri: &str) -> Result<McpResourceReadResult, McpError> {
+        let _ = uri;
+        Err(McpError::Protocol(
+            "resources/read is not supported by this MCP transport".to_owned(),
+        ))
+    }
+
+    /// Call MCP `resources/subscribe` for `uri`.
+    async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        let _ = uri;
+        Err(McpError::Protocol(
+            "resources/subscribe is not supported by this MCP transport".to_owned(),
+        ))
+    }
+
+    /// Call MCP `resources/unsubscribe` for `uri`.
+    async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        let _ = uri;
+        Err(McpError::Protocol(
+            "resources/unsubscribe is not supported by this MCP transport".to_owned(),
+        ))
+    }
+
+    /// Call MCP `prompts/list` across all bounded cursor pages.
+    async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        Err(McpError::Protocol(
+            "prompts/list is not supported by this MCP transport".to_owned(),
+        ))
+    }
+
+    /// Call MCP `prompts/get` for `name` with optional string arguments.
+    async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        let _ = (name, arguments);
+        Err(McpError::Protocol(
+            "prompts/get is not supported by this MCP transport".to_owned(),
+        ))
+    }
+
     /// Monotonic counter incremented each time this server emits `notifications/tools/list_changed`.
     fn tools_list_revision(&self) -> u64 {
         0
     }
 
+    /// Monotonic counter incremented each time this server emits
+    /// `notifications/resources/list_changed`.
+    fn resources_list_revision(&self) -> u64 {
+        0
+    }
+
+    /// Monotonic counter incremented each time this server emits
+    /// `notifications/prompts/list_changed`.
+    fn prompts_list_revision(&self) -> u64 {
+        0
+    }
+
     /// Subscribe to server-initiated lifecycle notifications (`notifications/tools/list_changed`,
-    /// `notifications/progress`, etc.) when supported by the transport.
+    /// `notifications/resources/list_changed`, `notifications/resources/updated`,
+    /// `notifications/prompts/list_changed`, `notifications/progress`, etc.) when supported by
+    /// the transport.
     fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {
         None
     }

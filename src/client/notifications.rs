@@ -62,6 +62,12 @@ pub struct McpProgressNotification {
 pub enum McpServerNotification {
     /// Server emitted `notifications/tools/list_changed`; bridged catalogs should refresh.
     ToolsListChanged { revision: u64 },
+    /// Server emitted `notifications/resources/list_changed`; resource catalogs should refresh.
+    ResourcesListChanged { revision: u64 },
+    /// Server emitted `notifications/resources/updated` for a specific resource URI.
+    ResourceUpdated { uri: String },
+    /// Server emitted `notifications/prompts/list_changed`; prompt catalogs should refresh.
+    PromptsListChanged { revision: u64 },
     /// Server emitted a valid `notifications/progress` update.
     Progress(McpProgressNotification),
     /// Any other server notification method.
@@ -212,6 +218,8 @@ impl McpProgressBridge {
 #[derive(Debug)]
 pub(super) struct McpNotificationHub {
     tools_list_revision: AtomicU64,
+    resources_list_revision: AtomicU64,
+    prompts_list_revision: AtomicU64,
     sender: broadcast::Sender<McpServerNotification>,
 }
 
@@ -226,12 +234,22 @@ impl McpNotificationHub {
         let (sender, _) = broadcast::channel(MAX_NOTIFICATION_QUEUE);
         Self {
             tools_list_revision: AtomicU64::new(0),
+            resources_list_revision: AtomicU64::new(0),
+            prompts_list_revision: AtomicU64::new(0),
             sender,
         }
     }
 
     pub(super) fn tools_list_revision(&self) -> u64 {
         self.tools_list_revision.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn resources_list_revision(&self) -> u64 {
+        self.resources_list_revision.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn prompts_list_revision(&self) -> u64 {
+        self.prompts_list_revision.load(Ordering::SeqCst)
     }
 
     pub(super) fn subscribe(&self) -> broadcast::Receiver<McpServerNotification> {
@@ -247,6 +265,29 @@ impl McpNotificationHub {
                     .fetch_add(1, Ordering::SeqCst)
                     .saturating_add(1);
                 McpServerNotification::ToolsListChanged { revision }
+            }
+            "notifications/resources/list_changed" => {
+                let revision = self
+                    .resources_list_revision
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                McpServerNotification::ResourcesListChanged { revision }
+            }
+            "notifications/resources/updated" => {
+                let Some(raw_uri) = params.get("uri").and_then(Value::as_str) else {
+                    return;
+                };
+                let Ok(uri) = crate::resource_uri::normalize_resource_uri(raw_uri) else {
+                    return;
+                };
+                McpServerNotification::ResourceUpdated { uri }
+            }
+            "notifications/prompts/list_changed" => {
+                let revision = self
+                    .prompts_list_revision
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                McpServerNotification::PromptsListChanged { revision }
             }
             "notifications/progress" => {
                 if let Some(parsed) = parse_progress_notification(&params) {

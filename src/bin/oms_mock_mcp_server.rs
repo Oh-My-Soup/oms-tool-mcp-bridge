@@ -6,13 +6,21 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::let_underscore_must_use, reason = "test code")]
 
-use std::io::{self, BufRead, Write};
+use std::{
+    collections::BTreeSet,
+    io::{self, BufRead, Write},
+};
 
 use serde_json::{Value, json};
 
+const DYNAMIC_TOOL: u8 = 1;
+const DYNAMIC_RESOURCE: u8 = 2;
+const DYNAMIC_PROMPT: u8 = 4;
+
 struct ServerState {
     extended_tools: bool,
-    dynamic_tool_added: bool,
+    dynamic_flags: u8,
+    subscribed_uris: BTreeSet<String>,
     exit_after_requests: Option<u64>,
     handled_requests: u64,
     next_server_req_id: u64,
@@ -53,20 +61,31 @@ fn handle_request(
     let id = id?;
 
     let response = match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {
+        "initialize" => {
+            let capabilities = if state.extended_tools {
+                json!({
+                    "tools": { "listChanged": true },
+                    "resources": { "subscribe": true, "listChanged": true },
+                    "prompts": { "listChanged": true }
+                })
+            } else {
+                json!({
                     "tools": { "listChanged": true }
-                },
-                "serverInfo": {
-                    "name": "oms-mock-mcp-server",
-                    "version": "0.1.0"
+                })
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": capabilities,
+                    "serverInfo": {
+                        "name": "oms-mock-mcp-server",
+                        "version": "0.1.0"
+                    }
                 }
-            }
-        }),
+            })
+        }
         "tools/list" => {
             let mut tools = vec![
                 json!({
@@ -129,8 +148,23 @@ fn handle_request(
                         }
                     }
                 }));
+                tools.push(json!({
+                    "name": "trigger_resource_events",
+                    "description": "Emit notifications/resources/updated and notifications/resources/list_changed.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "uri": { "type": "string" }
+                        }
+                    }
+                }));
+                tools.push(json!({
+                    "name": "trigger_prompts_changed",
+                    "description": "Enable a dynamic prompt and emit notifications/prompts/list_changed.",
+                    "inputSchema": { "type": "object" }
+                }));
             }
-            if state.dynamic_tool_added {
+            if (state.dynamic_flags & DYNAMIC_TOOL) != 0 {
                 tools.push(json!({
                     "name": "dynamic_echo",
                     "description": "Dynamically registered tool after list_changed.",
@@ -288,7 +322,7 @@ fn handle_request(
                     })
                 }
                 "toggle_dynamic_tool" => {
-                    state.dynamic_tool_added = true;
+                    state.dynamic_flags |= DYNAMIC_TOOL;
                     let notif = json!({
                         "jsonrpc": "2.0",
                         "method": "notifications/tools/list_changed",
@@ -329,12 +363,311 @@ fn handle_request(
                         }
                     })
                 }
+                "trigger_resource_events" => {
+                    let uri = args
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("docs://readme");
+                    state.dynamic_flags |= DYNAMIC_RESOURCE;
+                    let updated = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/resources/updated",
+                        "params": { "uri": uri }
+                    });
+                    let _ = send_json(out, &updated);
+                    let changed = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/resources/list_changed",
+                        "params": {}
+                    });
+                    let _ = send_json(out, &changed);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("notified:{uri}") }],
+                            "isError": false
+                        }
+                    })
+                }
+                "trigger_prompts_changed" => {
+                    state.dynamic_flags |= DYNAMIC_PROMPT;
+                    let changed = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/prompts/list_changed",
+                        "params": {}
+                    });
+                    let _ = send_json(out, &changed);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "prompts changed" }],
+                            "isError": false
+                        }
+                    })
+                }
                 other => json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": {
                         "code": -32601,
                         "message": format!("unknown mock tool `{other}`")
+                    }
+                }),
+            }
+        }
+        "resources/list" if state.extended_tools => {
+            let cursor = msg
+                .get("params")
+                .and_then(|params| params.get("cursor"))
+                .and_then(Value::as_str);
+            if cursor.is_none() {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resources": [
+                            {
+                                "uri": "docs://readme",
+                                "name": "readme",
+                                "title": "Project Readme",
+                                "description": "Primary guide",
+                                "mimeType": "text/markdown"
+                            }
+                        ],
+                        "nextCursor": "res-page-2"
+                    }
+                })
+            } else {
+                let mut resources = vec![json!({
+                    "uri": "docs://logo.png",
+                    "name": "logo",
+                    "mimeType": "image/png"
+                })];
+                if (state.dynamic_flags & DYNAMIC_RESOURCE) != 0 {
+                    resources.push(json!({
+                        "uri": "docs://changelog",
+                        "name": "changelog",
+                        "mimeType": "text/plain"
+                    }));
+                }
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "resources": resources }
+                })
+            }
+        }
+        "resources/templates/list" if state.extended_tools => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resourceTemplates": [
+                    {
+                        "uriTemplate": "docs://topics/{topic}",
+                        "name": "topic-doc",
+                        "description": "Topic documentation",
+                        "mimeType": "text/markdown"
+                    }
+                ]
+            }
+        }),
+        "resources/read" if state.extended_tools => {
+            let uri = msg
+                .get("params")
+                .and_then(|params| params.get("uri"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match uri {
+                "docs://readme" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": "docs://readme",
+                            "mimeType": "text/markdown",
+                            "text": "# Welcome to OMS MCP Resources"
+                        }]
+                    }
+                }),
+                "docs://changelog" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": "docs://changelog",
+                            "mimeType": "text/plain",
+                            "text": "v2: resources and prompts"
+                        }]
+                    }
+                }),
+                "docs://logo.png" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": "docs://logo.png",
+                            "mimeType": "image/png",
+                            "blob": "iVBORw0KGgoNT0NL"
+                        }]
+                    }
+                }),
+                "docs://oversized" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": "docs://oversized",
+                            "mimeType": "text/plain",
+                            "text": "A".repeat(4096)
+                        }]
+                    }
+                }),
+                other if other.starts_with("docs://topics/") => {
+                    let topic = other.strip_prefix("docs://topics/").unwrap_or_default();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{
+                                "uri": other,
+                                "mimeType": "text/markdown",
+                                "text": format!("Topic article: {topic}")
+                            }]
+                        }
+                    })
+                }
+                other => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32002,
+                        "message": format!("resource not found: {other}")
+                    }
+                }),
+            }
+        }
+        "resources/subscribe" if state.extended_tools => {
+            let uri = msg
+                .get("params")
+                .and_then(|params| params.get("uri"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            state.subscribed_uris.insert(uri);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            })
+        }
+        "resources/unsubscribe" if state.extended_tools => {
+            let uri = msg
+                .get("params")
+                .and_then(|params| params.get("uri"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            state.subscribed_uris.remove(uri);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            })
+        }
+        "prompts/list" if state.extended_tools => {
+            let mut prompts = vec![json!({
+                "name": "summarize_file",
+                "title": "Summarize File",
+                "description": "Summarize a source file with optional focus.",
+                "arguments": [
+                    { "name": "path", "description": "File path", "required": true },
+                    { "name": "max_lines", "description": "Line budget", "required": false }
+                ]
+            })];
+            if (state.dynamic_flags & DYNAMIC_PROMPT) != 0 {
+                prompts.push(json!({
+                    "name": "audit_security",
+                    "description": "Dynamic security audit prompt.",
+                    "arguments": [
+                        { "name": "target", "required": true }
+                    ]
+                }));
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": prompts }
+            })
+        }
+        "prompts/get" if state.extended_tools => {
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            let prompt_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match prompt_name {
+                "summarize_file" => {
+                    let path = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let max_lines = args
+                        .get("max_lines")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "description": "Rendered summary prompt",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": {
+                                        "type": "text",
+                                        "text": format!("Summarize `{path}` (limit={max_lines})")
+                                    }
+                                },
+                                {
+                                    "role": "assistant",
+                                    "content": [
+                                        { "type": "text", "text": "Ready to summarize." }
+                                    ]
+                                }
+                            ]
+                        }
+                    })
+                }
+                "audit_security" => {
+                    let target = args
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "description": "Security audit prompt",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": { "type": "text", "text": format!("Audit `{target}`") }
+                                }
+                            ]
+                        }
+                    })
+                }
+                other => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": format!("unknown prompt `{other}`")
                     }
                 }),
             }
@@ -380,7 +713,8 @@ fn main() {
 
     let mut state = ServerState {
         extended_tools: cli_args.iter().any(|arg| arg == "--extended-tools"),
-        dynamic_tool_added: false,
+        dynamic_flags: 0,
+        subscribed_uris: BTreeSet::new(),
         exit_after_requests: parse_exit_after_requests(&cli_args),
         handled_requests: 0,
         next_server_req_id: 9000,

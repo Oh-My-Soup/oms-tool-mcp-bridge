@@ -83,24 +83,116 @@ fn parse_tool_list(result: &Value) -> Result<Vec<McpToolInfo>, McpError> {
 
 /// All tools of a server that may answer `tools/list` in pages. `request` sends one such request.
 pub(super) async fn list_all_tools<Answer>(
-    mut request: impl FnMut(Value) -> Answer,
+    request: impl FnMut(Value) -> Answer,
 ) -> Result<Vec<McpToolInfo>, McpError>
 where
     Answer: Future<Output = Result<Value, McpError>>,
 {
-    let mut tools = Vec::new();
+    list_all_pages("tools/list", usize::MAX, parse_tool_list, request).await
+}
+
+/// Paginate any cursor-based MCP list endpoint (`tools/list`, `resources/list`,
+/// `resources/templates/list`, `prompts/list`) with explicit page and total item bounds (`CS-37`).
+pub(super) async fn list_all_pages<Item, Answer>(
+    method: &str,
+    max_items: usize,
+    mut parse_page: impl FnMut(&Value) -> Result<Vec<Item>, McpError>,
+    mut request: impl FnMut(Value) -> Answer,
+) -> Result<Vec<Item>, McpError>
+where
+    Answer: Future<Output = Result<Value, McpError>>,
+{
+    let mut items = Vec::new();
     let mut params = serde_json::json!({});
     for _ in 0..MAX_TOOL_PAGES {
         let page = request(params).await?;
-        tools.extend(parse_tool_list(&page)?);
+        let batch = parse_page(&page)?;
+        let next_total = items.len().saturating_add(batch.len());
+        if next_total > max_items {
+            return Err(McpError::PayloadTooLarge {
+                max_bytes: max_items,
+                actual_bytes: next_total,
+            });
+        }
+        items.extend(batch);
         let Some(cursor) = page.get("nextCursor").and_then(Value::as_str) else {
-            return Ok(tools);
+            return Ok(items);
         };
         params = serde_json::json!({ "cursor": cursor });
     }
     Err(McpError::Protocol(format!(
-        "MCP tools/list has more than {MAX_TOOL_PAGES} pages"
+        "MCP {method} has more than {MAX_TOOL_PAGES} pages"
     )))
+}
+
+/// Map a single MCP content item (`text`, `image`, `resource`, `resource_link`, `audio`) into
+/// bounded OMS [`ContentBlock`]s, [`ToolArtifact`]s, and decoded [`McpMediaPayload`]s.
+pub(super) fn map_mcp_content_item(
+    item: &Value,
+    idx: usize,
+    max_media_bytes: usize,
+    content: &mut Vec<ContentBlock>,
+    artifacts: &mut Vec<ToolArtifact>,
+    media_payloads: &mut Vec<McpMediaPayload>,
+) {
+    let effective_media_cap = max_media_bytes.min(MAX_INLINE_IMAGE_BYTES);
+    let kind = item.get("type").and_then(Value::as_str);
+    match kind {
+        Some("text") => {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            content.push(ContentBlock::Text { text });
+        }
+        Some("image") => {
+            map_image_item(
+                item,
+                idx,
+                effective_media_cap,
+                content,
+                artifacts,
+                media_payloads,
+            );
+        }
+        Some("resource") => {
+            map_embedded_resource(
+                item,
+                idx,
+                effective_media_cap,
+                content,
+                artifacts,
+                media_payloads,
+            );
+        }
+        Some("resource_link") => {
+            content.push(ContentBlock::Text {
+                text: format_resource_link(item),
+            });
+        }
+        Some("audio") => {
+            map_binary_media(
+                item.get("data").and_then(Value::as_str),
+                item.get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream"),
+                &format!("mcp-audio-{idx}"),
+                Some("audio".to_owned()),
+                effective_media_cap,
+                false,
+                content,
+                artifacts,
+                media_payloads,
+            );
+        }
+        other => {
+            let label = other.unwrap_or("unknown");
+            content.push(ContentBlock::Text {
+                text: format!("[Unsupported MCP content block type `{label}`]"),
+            });
+        }
+    }
 }
 
 /// Map an MCP `tools/call` JSON result into typed OMS [`ContentBlock`]s, content-addressed
@@ -123,64 +215,22 @@ pub(super) fn parse_call_result(result: Value, max_media_bytes: usize) -> McpCal
             if content.len() >= MAX_CONTENT_BLOCKS {
                 break;
             }
-            let kind = item.get("type").and_then(Value::as_str);
-            match kind {
-                Some("text") => {
-                    let text = item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    raw_text_blocks.push(text.clone());
-                    content.push(ContentBlock::Text { text });
-                }
-                Some("image") => {
-                    map_image_item(
-                        item,
-                        idx,
-                        effective_media_cap,
-                        &mut content,
-                        &mut artifacts,
-                        &mut media_payloads,
-                    );
-                }
-                Some("resource") => {
-                    map_embedded_resource(
-                        item,
-                        idx,
-                        effective_media_cap,
-                        &mut content,
-                        &mut artifacts,
-                        &mut media_payloads,
-                    );
-                }
-                Some("resource_link") => {
-                    content.push(ContentBlock::Text {
-                        text: format_resource_link(item),
-                    });
-                }
-                Some("audio") => {
-                    map_binary_media(
-                        item.get("data").and_then(Value::as_str),
-                        item.get("mimeType")
-                            .and_then(Value::as_str)
-                            .unwrap_or("application/octet-stream"),
-                        &format!("mcp-audio-{idx}"),
-                        Some("audio".to_owned()),
-                        effective_media_cap,
-                        false,
-                        &mut content,
-                        &mut artifacts,
-                        &mut media_payloads,
-                    );
-                }
-                other => {
-                    let label = other.unwrap_or("unknown");
-                    content.push(ContentBlock::Text {
-                        text: format!("[Unsupported MCP content block type `{label}`]"),
-                    });
-                }
+            if item.get("type").and_then(Value::as_str) == Some("text") {
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                raw_text_blocks.push(text);
             }
+            map_mcp_content_item(
+                item,
+                idx,
+                effective_media_cap,
+                &mut content,
+                &mut artifacts,
+                &mut media_payloads,
+            );
         }
     }
 
@@ -414,7 +464,10 @@ fn map_binary_media(
     });
 }
 
-fn decode_base64_bounded(raw: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
+pub(super) fn decode_base64_bounded(
+    raw: &str,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -462,7 +515,7 @@ fn decode_base64_bounded(raw: &str, max_decoded_bytes: usize) -> Result<Vec<u8>,
     Ok(decoded)
 }
 
-fn sanitize_mime_label(raw: &str) -> String {
+pub(super) fn sanitize_mime_label(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
