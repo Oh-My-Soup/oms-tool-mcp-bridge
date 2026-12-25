@@ -901,3 +901,30 @@ async fn bridged_tool_omits_image_refs_without_resolver_and_strips_raw_base64() 
 
     client.kill_child().await.unwrap();
 }
+
+#[test]
+fn config_parser_rejects_zero_timeout_in_milliseconds() {
+    let err = parse_mcp_config_str(
+        r#"{
+            "mcpServers": {
+                "zero-timeout": {
+                    "type": "stdio",
+                    "command": "safe-bin",
+                    "timeout": 0
+                }
+            }
+        }"#,
+        McpConfigScope::User,
+        Path::new("mcp.json"),
+    )
+    .unwrap_err();
+    match err {
+        McpError::InvalidDescriptor(msg) => {
+            assert!(
+                msg.contains("milliseconds") && msg.contains(">= 1"),
+                "expected clear millisecond timeout error, got: {msg}"
+            );
+        }
+        other => panic!("expected InvalidDescriptor, got {other:?}"),
+    }
+}

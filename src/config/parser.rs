@@ -256,6 +256,12 @@ fn validate_raw_server(
         }
     };
 
+    if entry.timeout == Some(0) {
+        return Err(McpError::InvalidDescriptor(format!(
+            "MCP server `{name}` has invalid timeout `0`: timeout is in milliseconds and must be >= 1"
+        )));
+    }
+
     Ok(McpServerConfig {
         name: name.to_owned(),
         transport,

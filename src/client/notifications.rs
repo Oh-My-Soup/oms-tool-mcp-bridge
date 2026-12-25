@@ -101,35 +101,22 @@ pub fn parse_progress_notification(params: &Value) -> Option<McpProgressNotifica
 }
 
 /// Convert a validated [`McpProgressNotification`] into bounded OMS `ToolProgressUpdate` fields.
+///
+/// MCP progress tokens are unitless step/fraction counters (not byte offsets), so `bytes_processed`
+/// and `total_bytes` are reported as `None` while the original numeric progress is included in the
+/// message.
 pub(super) fn to_tool_progress_fields(
     notification: &McpProgressNotification,
 ) -> (String, Option<u64>, Option<u64>) {
-    let processed = finite_non_negative_to_u64(notification.progress);
-    let total = notification.total.and_then(finite_non_negative_to_u64);
-    let amount = match (processed, total) {
-        (Some(done), Some(all)) => format!("{done}/{all}"),
-        (Some(done), None) => done.to_string(),
-        _ => format!("{}", notification.progress),
+    let amount = match notification.total {
+        Some(all) => format!("{}/{all}", notification.progress),
+        None => format!("{}", notification.progress),
     };
     let formatted = match &notification.message {
         Some(msg) => truncate_utf8(&format!("{msg} ({amount})"), MAX_PROGRESS_MESSAGE_BYTES),
         None => format!("MCP progress {amount}"),
     };
-    (formatted, processed, total)
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "value is explicitly validated finite and clamped to [0.0, u64::MAX as f64]"
-)]
-fn finite_non_negative_to_u64(value: f64) -> Option<u64> {
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    let clamped = value.floor().min(u64::MAX as f64);
-    Some(clamped as u64)
+    (formatted, None, None)
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {
@@ -182,6 +169,20 @@ impl McpProgressBridge {
         &self.token
     }
 
+    /// Forward an already-parsed [`McpProgressNotification`] if the per-call budget allows.
+    pub(super) async fn forward_notification(&mut self, parsed: &McpProgressNotification) {
+        if self.forwarded >= self.max_updates {
+            return;
+        }
+        self.forwarded = self.forwarded.saturating_add(1);
+        let (message, processed, total) = to_tool_progress_fields(parsed);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort progress forwarding must not fail an otherwise healthy MCP call"
+        )]
+        let _ = self.reporter.emit(message, processed, total).await;
+    }
+
     /// Forward `params` if `method == "notifications/progress"`, the token matches, and the
     /// per-call forwarding budget has not been exhausted.
     pub(super) async fn handle_notification(&mut self, method: &str, params: &Value) -> bool {
@@ -194,16 +195,7 @@ impl McpProgressBridge {
         if parsed.token != self.token {
             return false;
         }
-        if self.forwarded >= self.max_updates {
-            return true;
-        }
-        self.forwarded = self.forwarded.saturating_add(1);
-        let (message, processed, total) = to_tool_progress_fields(&parsed);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort progress forwarding must not fail an otherwise healthy MCP call"
-        )]
-        let _ = self.reporter.emit(message, processed, total).await;
+        self.forward_notification(&parsed).await;
         true
     }
 }
@@ -341,8 +333,8 @@ mod tests {
 
         let updates = sink.updates.lock().unwrap();
         assert_eq!(updates.len(), 2);
-        assert_eq!(updates[0].bytes_processed, Some(1));
-        assert_eq!(updates[0].total_bytes, Some(3));
+        assert_eq!(updates[0].bytes_processed, None);
+        assert_eq!(updates[0].total_bytes, None);
         assert!(!updates[0].message.contains('\x1b'));
         assert!(updates[0].message.contains("(1/3)"));
     }
