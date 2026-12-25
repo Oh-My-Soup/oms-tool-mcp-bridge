@@ -30,7 +30,7 @@ pub fn scoped_tool_name(server_id: &str, tool_name: &str) -> Result<String, McpE
     Ok(format!("mcp__{server_id}__{tool_name}"))
 }
 
-fn validate_mcp_segment(field: &str, value: &str) -> Result<(), McpError> {
+pub(crate) fn validate_mcp_segment(field: &str, value: &str) -> Result<(), McpError> {
     if value.is_empty() || value.len() > 128 {
         return Err(McpError::InvalidDescriptor(format!(
             "{field} must be between 1 and 128 bytes"
@@ -299,6 +299,76 @@ impl McpToolScope {
             self.principals.push(principal);
         }
         Ok(registered)
+    }
+
+    /// Atomically replace all previously registered tools belonging to `principal.server_id`
+    /// with `discovered` (used when `notifications/tools/list_changed` fires).
+    ///
+    /// Rejects cross-session or revoked principals fail-closed. If any discovered tool entry is
+    /// invalid, the previous tool set for `principal.server_id` remains untouched.
+    pub fn replace_server_tools(
+        &mut self,
+        principal: Arc<McpServerPrincipal>,
+        discovered: Vec<McpToolInfo>,
+    ) -> Result<Vec<ToolDescriptor>, McpError> {
+        if principal.session_id != self.session_id {
+            return Err(McpError::SessionMismatch {
+                expected: self.session_id,
+                actual: principal.session_id,
+            });
+        }
+        principal.check_active()?;
+
+        let mut entries = Vec::with_capacity(discovered.len());
+        for info in discovered {
+            let descriptor =
+                principal.tool_descriptor(&info.name, info.description, info.input_schema)?;
+            entries.push(ScopedMcpTool {
+                qualified_name: descriptor.tool_id.clone(),
+                server_id: principal.server_id.clone(),
+                remote_tool_name: info.name,
+                descriptor,
+                principal: Arc::clone(&principal),
+            });
+        }
+
+        let target_server = principal.server_id.as_str();
+        self.tools
+            .retain(|_, existing| existing.server_id != target_server);
+
+        let registered = entries
+            .iter()
+            .map(|entry| entry.descriptor.clone())
+            .collect();
+        for entry in entries {
+            self.tools.insert(entry.qualified_name.clone(), entry);
+        }
+        if !self
+            .principals
+            .iter()
+            .any(|known| Arc::ptr_eq(known, &principal))
+        {
+            self.principals.push(principal);
+        }
+        Ok(registered)
+    }
+
+    /// Refresh tools for `client` by querying `client.list_tools()` and atomically replacing
+    /// that server's entries in this session scope.
+    pub async fn sync_server_tools(
+        &mut self,
+        client: &dyn crate::client::McpTransportClient,
+    ) -> Result<Vec<ToolDescriptor>, McpError> {
+        let principal = Arc::clone(client.principal());
+        if principal.session_id != self.session_id {
+            return Err(McpError::SessionMismatch {
+                expected: self.session_id,
+                actual: principal.session_id,
+            });
+        }
+        principal.check_active()?;
+        let discovered = client.list_tools().await?;
+        self.replace_server_tools(principal, discovered)
     }
 
     /// Look up a scoped tool strictly on behalf of `caller_session`.
