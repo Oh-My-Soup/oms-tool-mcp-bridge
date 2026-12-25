@@ -18,6 +18,7 @@ path = "src/bin/oms_mock_mcp_server.rs"
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
+getrandom = "0.4"
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
@@ -27,6 +28,7 @@ oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = [
     "io-std",
@@ -43,6 +45,7 @@ url = "2"
 [dev-dependencies]
 semver = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["net"] }
 
 [lints.rust]
 unreachable_pub = "warn"

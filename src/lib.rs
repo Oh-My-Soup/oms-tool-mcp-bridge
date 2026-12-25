@@ -14,6 +14,7 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod manager;
+pub mod oauth;
 pub mod resource_uri;
 pub mod scope;
 
@@ -48,6 +49,26 @@ pub use config::{
 };
 pub use error::McpError;
 pub use manager::{McpManager, McpManagerEvent, McpResolvedResource, McpServerResourcesSnapshot};
+pub use oauth::{
+    AuthorizationServerMetadata, DEFAULT_MAX_STEP_UP_ATTEMPTS, DEFAULT_OAUTH_DISCOVERY_TIMEOUT,
+    DEFAULT_OAUTH_LOGIN_TTL_MS, DEFAULT_OAUTH_REFRESH_SKEW_MS, DEFAULT_OAUTH_TOKEN_TIMEOUT,
+    DynamicClientRegistrationRequest, DynamicClientRegistrationResponse, HARD_MAX_STEP_UP_ATTEMPTS,
+    InMemoryOAuthSecretStore, MAX_AUTHORIZATION_SERVERS, MAX_OAUTH_METADATA_BYTES,
+    MAX_OAUTH_SCOPES, MAX_OAUTH_SECRET_BYTES, MAX_OAUTH_TOKEN_RESPONSE_BYTES, MAX_OAUTH_URL_BYTES,
+    MAX_STORED_SECRET_HANDLES, McpOAuthCoordinatorConfig, McpOAuthLoginFlow,
+    McpOAuthReauthCoordinator, OAuthAuthorizationPrompt, OAuthCallbackCode, OAuthConsentHandler,
+    OAuthDiscoveryOptions, OAuthDiscoveryResult, OAuthLoginConfig, OAuthLoginState,
+    OAuthSecretBrokerStore, OAuthTokenHandle, OAuthUrlPolicy, PkcePair, ProtectedResourceMetadata,
+    RedactedSecret, StepUpChallenge, StepUpReauthOutcome, StepUpReauthPlan,
+    WwwAuthenticateChallenge, detect_step_up_reauth, discover_oauth_metadata,
+    dynamic_client_registration_preview, extract_challenge_scopes, extract_insufficient_scope,
+    extract_resource_metadata_url, extract_tool_result_www_authenticate, generate_oauth_state,
+    merge_oauth_scopes, normalize_issuer_url, oauth_access_token_handle,
+    oauth_client_secret_handle, oauth_refresh_token_handle, parse_oauth_callback_url,
+    parse_scope_list, parse_www_authenticate, refresh_oauth_token_handle, register_dynamic_client,
+    rfc8414_metadata_urls, rfc9728_metadata_urls, validate_oauth_redirect_uri, validate_oauth_url,
+    verify_response_redirect_safety,
+};
 use oms_contracts::{ContractSlot, TrustClass};
 use oms_sdk::{RpcToolServer, Tool, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
