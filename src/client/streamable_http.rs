@@ -32,8 +32,8 @@ use super::{
     response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
     roots::{answer_server_request, client_initialize_capabilities},
     sse_framing::{
-        BoundedSseDecoder, find_header_case_insensitive, parse_sse_jsonrpc_messages,
-        validate_mcp_session_id, validate_protocol_version_header,
+        BoundedSseDecoder, parse_sse_jsonrpc_messages, session_id_from_headers,
+        validate_protocol_version_header,
     },
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
@@ -60,6 +60,13 @@ impl Default for HttpBrokerEpochs {
 struct HttpSessionState {
     session_id: Option<String>,
     generation: u64,
+}
+
+/// Headers of the exchange in which the server sent a request. The reply repeats them, because the
+/// session of the client can be another one by then, or not be set yet during `initialize`.
+struct ExchangeSession {
+    session_id: Option<String>,
+    protocol_version: Option<String>,
 }
 
 struct ReinitTrigger {
@@ -282,19 +289,26 @@ impl StreamableHttpMcpClient {
         Ok((req, sent_session, sent_generation))
     }
 
+    /// Store the session id of a response to a request of `sent_generation`, in `target_override`
+    /// if it is given.
     async fn capture_session_id(
         &self,
         headers: &BTreeMap<String, String>,
+        sent_generation: u64,
         target_override: Option<&mut Option<String>>,
     ) -> Result<(), McpError> {
-        if let Some(sid) = find_header_case_insensitive(headers, "mcp-session-id") {
-            if !sid.is_empty() {
-                validate_mcp_session_id(sid)?;
-                match target_override {
-                    Some(slot) => *slot = Some(sid.to_owned()),
-                    None => self.session_state.lock().await.session_id = Some(sid.to_owned()),
-                }
-            }
+        let Some(sid) = session_id_from_headers(headers)? else {
+            return Ok(());
+        };
+        if let Some(slot) = target_override {
+            *slot = Some(sid);
+            return Ok(());
+        }
+
+        let mut state = self.session_state.lock().await;
+        // A late response must not bring back the session that a reconnect has replaced.
+        if state.generation == sent_generation {
+            state.session_id = Some(sid);
         }
         Ok(())
     }
@@ -313,7 +327,7 @@ impl StreamableHttpMcpClient {
         let override_for_req = init_override
             .as_ref()
             .map(|(slot, ver)| (slot.as_deref(), *ver));
-        let (req, _, _) = self.build_post_request(&payload, override_for_req).await?;
+        let (req, _, sent_generation) = self.build_post_request(&payload, override_for_req).await?;
         let resp = self
             .broker
             .execute_http_stream(req)
@@ -326,13 +340,17 @@ impl StreamableHttpMcpClient {
             )));
         }
         let session_target = init_override.map(|(slot, _)| slot);
-        self.capture_session_id(&resp.headers, session_target)
+        self.capture_session_id(&resp.headers, sent_generation, session_target)
             .await?;
         Ok(())
     }
 
-    async fn post_server_reply_best_effort(&self, reply: &Value) {
-        if let Ok((req, _, _)) = self.build_post_request(reply, None).await {
+    async fn post_server_reply_best_effort(&self, reply: &Value, exchange: &ExchangeSession) {
+        let headers = (
+            exchange.session_id.as_deref(),
+            exchange.protocol_version.as_deref(),
+        );
+        if let Ok((req, _, _)) = self.build_post_request(reply, Some(headers)).await {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort reply to an inbound MCP server request over Streamable HTTP"
@@ -396,6 +414,7 @@ impl StreamableHttpMcpClient {
             .map(|(slot, ver)| (slot.as_deref(), *ver));
         let (req, sent_session, sent_generation) =
             self.build_post_request(&payload, override_for_req).await?;
+        let protocol_version = req.headers.get("mcp-protocol-version").cloned();
         let mut resp = self
             .broker
             .execute_http_stream(req)
@@ -425,8 +444,13 @@ impl StreamableHttpMcpClient {
         }
 
         let session_target = init_override.map(|(slot, _)| slot);
-        self.capture_session_id(&resp.headers, session_target)
+        self.capture_session_id(&resp.headers, sent_generation, session_target)
             .await?;
+
+        let exchange = ExchangeSession {
+            session_id: session_id_from_headers(&resp.headers)?.or(sent_session),
+            protocol_version,
+        };
 
         // Determine whether the response is SSE vs JSON using `oms_provider_support::sse`.
         let header_says_sse = is_sse_response(&resp.headers, b"{}");
@@ -448,8 +472,15 @@ impl StreamableHttpMcpClient {
         };
 
         let result = if is_sse {
-            self.read_sse_rpc_response(method, id, resp, first_chunk, progress_bridge.as_mut())
-                .await?
+            self.read_sse_rpc_response(
+                method,
+                id,
+                resp,
+                first_chunk,
+                &exchange,
+                progress_bridge.as_mut(),
+            )
+            .await?
         } else {
             self.read_json_rpc_response(method, id, resp, first_chunk)
                 .await?
@@ -505,6 +536,7 @@ impl StreamableHttpMcpClient {
         expected_id: u64,
         mut resp: HttpBrokerStreamResponse,
         first_chunk: Option<Vec<u8>>,
+        exchange: &ExchangeSession,
         mut progress_bridge: Option<&mut McpProgressBridge>,
     ) -> Result<Value, McpError> {
         let mut decoder =
@@ -513,7 +545,12 @@ impl StreamableHttpMcpClient {
         if let Some(chunk) = first_chunk {
             decoder.push(&chunk)?;
             if let Some(result) = self
-                .drain_sse_frames(&mut decoder, expected_id, progress_bridge.as_deref_mut())
+                .drain_sse_frames(
+                    &mut decoder,
+                    expected_id,
+                    exchange,
+                    progress_bridge.as_deref_mut(),
+                )
                 .await?
             {
                 return Ok(result);
@@ -530,7 +567,12 @@ impl StreamableHttpMcpClient {
             self.principal.check_active()?;
             decoder.push(&chunk)?;
             if let Some(result) = self
-                .drain_sse_frames(&mut decoder, expected_id, progress_bridge.as_deref_mut())
+                .drain_sse_frames(
+                    &mut decoder,
+                    expected_id,
+                    exchange,
+                    progress_bridge.as_deref_mut(),
+                )
                 .await?
             {
                 return Ok(result);
@@ -543,6 +585,7 @@ impl StreamableHttpMcpClient {
                     frame.event.as_deref(),
                     &frame.data,
                     expected_id,
+                    exchange,
                     progress_bridge,
                 )
                 .await?
@@ -560,6 +603,7 @@ impl StreamableHttpMcpClient {
         &self,
         decoder: &mut BoundedSseDecoder,
         expected_id: u64,
+        exchange: &ExchangeSession,
         mut progress_bridge: Option<&mut McpProgressBridge>,
     ) -> Result<Option<Value>, McpError> {
         while let Some(frame) = decoder.next_frame()? {
@@ -568,6 +612,7 @@ impl StreamableHttpMcpClient {
                     frame.event.as_deref(),
                     &frame.data,
                     expected_id,
+                    exchange,
                     progress_bridge.as_deref_mut(),
                 )
                 .await?
@@ -583,6 +628,7 @@ impl StreamableHttpMcpClient {
         event_name: Option<&str>,
         data: &str,
         expected_id: u64,
+        exchange: &ExchangeSession,
         mut progress_bridge: Option<&mut McpProgressBridge>,
     ) -> Result<Option<Value>, McpError> {
         if !matches!(event_name, None | Some("message")) {
@@ -599,7 +645,7 @@ impl StreamableHttpMcpClient {
                         Some(&self.config.authorized_roots),
                         self.principal.granted_caps.flags.fs_read,
                     );
-                    self.post_server_reply_best_effort(&reply).await;
+                    self.post_server_reply_best_effort(&reply, exchange).await;
                 } else if let Some(method_str) = notif_method.as_str() {
                     let notif_params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                     if let Some(bridge) = progress_bridge.as_deref_mut() {
@@ -656,6 +702,7 @@ impl StreamableHttpMcpClient {
             match self.perform_initialize().await {
                 Ok(_info) => {
                     self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+                    self.notifications.announce_new_session();
                     return Ok(());
                 }
                 Err(err @ McpError::Revoked { .. }) => return Err(err),

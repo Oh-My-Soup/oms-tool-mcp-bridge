@@ -286,9 +286,10 @@ pub(super) fn resolve_same_origin_endpoint(
     base_sse_url: &str,
     raw_endpoint: &str,
 ) -> Result<String, McpError> {
-    let base = Url::parse(base_sse_url).map_err(|err| {
-        McpError::InvalidDescriptor(format!("invalid MCP SSE URL `{base_sse_url}`: {err}"))
-    })?;
+    // The errors leave out both URLs: ours can hold secrets from the environment, and the server
+    // controls the text and the length of the other one.
+    let base = Url::parse(base_sse_url)
+        .map_err(|err| McpError::InvalidDescriptor(format!("invalid MCP SSE URL: {err}")))?;
     if !matches!(base.scheme(), "http" | "https") {
         return Err(McpError::InvalidDescriptor(format!(
             "MCP SSE URL must use http or https scheme, got `{}`",
@@ -305,16 +306,13 @@ pub(super) fn resolve_same_origin_endpoint(
     }
 
     let resolved = base.join(trimmed).map_err(|err| {
-        McpError::Protocol(format!(
-            "failed resolving legacy SSE endpoint `{trimmed}`: {err}"
-        ))
+        McpError::Protocol(format!("failed resolving legacy SSE endpoint: {err}"))
     })?;
 
     if resolved.origin() != base.origin() {
         return Err(McpError::Protocol(format!(
-            "legacy SSE endpoint origin mismatch: expected {}, got {}",
-            base.origin().ascii_serialization(),
-            resolved.origin().ascii_serialization()
+            "legacy SSE endpoint origin mismatch: expected {}",
+            base.origin().ascii_serialization()
         )));
     }
 
@@ -322,7 +320,7 @@ pub(super) fn resolve_same_origin_endpoint(
 }
 
 /// Case-insensitive HTTP header lookup.
-pub(super) fn find_header_case_insensitive<'a>(
+fn find_header_case_insensitive<'a>(
     headers: &'a BTreeMap<String, String>,
     target: &str,
 ) -> Option<&'a str> {
@@ -332,9 +330,22 @@ pub(super) fn find_header_case_insensitive<'a>(
         .map(|(_, value)| value.as_str())
 }
 
+/// The valid, non-empty `Mcp-Session-Id` of a response, if the server sent one.
+pub(super) fn session_id_from_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<Option<String>, McpError> {
+    let Some(sid) =
+        find_header_case_insensitive(headers, "mcp-session-id").filter(|sid| !sid.is_empty())
+    else {
+        return Ok(None);
+    };
+    validate_mcp_session_id(sid)?;
+    Ok(Some(sid.to_owned()))
+}
+
 /// Validate a server-supplied `Mcp-Session-Id` header value before storing or reflecting it
 /// (`CS-34`, `CS-37`, MCP 2025-03-26 visible-ASCII `0x21..=0x7E` rule).
-pub(super) fn validate_mcp_session_id(raw: &str) -> Result<(), McpError> {
+fn validate_mcp_session_id(raw: &str) -> Result<(), McpError> {
     if raw.len() > MAX_MCP_SESSION_ID_BYTES {
         return Err(McpError::Protocol(format!(
             "server-supplied Mcp-Session-Id exceeds maximum of {MAX_MCP_SESSION_ID_BYTES} bytes"
@@ -509,5 +520,19 @@ mod tests {
         assert!(
             matches!(downgrade, McpError::Protocol(ref msg) if msg.contains("origin mismatch"))
         );
+    }
+
+    #[test]
+    fn endpoint_errors_do_not_repeat_the_urls() {
+        let own = resolve_same_origin_endpoint("https://user:SECRET@[bad/sse?key=SECRET", "/rpc")
+            .unwrap_err();
+        assert!(!own.to_string().contains("SECRET"), "{own}");
+
+        for endpoint in ["https://[TOKEN/rpc", "https://token.example.test/rpc"] {
+            let error =
+                resolve_same_origin_endpoint("https://mcp.example.test/sse", endpoint).unwrap_err();
+            let text = error.to_string().to_ascii_lowercase();
+            assert!(!text.contains("token"), "{text}");
+        }
     }
 }

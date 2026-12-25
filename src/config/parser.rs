@@ -18,7 +18,7 @@ use crate::{error::McpError, scope::validate_mcp_segment};
 #[derive(Deserialize)]
 struct RawMcpConfigFile {
     #[serde(rename = "mcpServers", default)]
-    entries: BTreeMap<String, RawMcpServerEntry>,
+    entries: BTreeMap<String, serde_json::Value>,
     #[serde(rename = "disabledServers", default)]
     disabled: Vec<String>,
     #[serde(rename = "enabledServers", default)]
@@ -75,9 +75,10 @@ pub fn parse_mcp_config_str(
         )));
     }
 
-    let raw: RawMcpConfigFile = serde_json::from_value(root_value).map_err(|err| {
+    // The errors of serde repeat the rejected value, which can be a secret in the wrong place.
+    let raw: RawMcpConfigFile = serde_json::from_value(root_value).map_err(|_| {
         McpError::InvalidDescriptor(format!(
-            "invalid MCP config schema in `{}`: {err}",
+            "invalid MCP config schema in `{}`: `mcpServers` must be an object, `disabledServers` and `enabledServers` must be lists of names",
             source_path.display()
         ))
     })?;
@@ -123,11 +124,17 @@ pub fn parse_mcp_config_str(
 
 fn validate_raw_server(
     name: &str,
-    entry: RawMcpServerEntry,
+    entry: serde_json::Value,
     scope: McpConfigScope,
     source_path: &Path,
 ) -> Result<McpServerConfig, McpError> {
     validate_mcp_segment("server_id", name)?;
+    let entry: RawMcpServerEntry = serde_json::from_value(entry).map_err(|_| {
+        McpError::InvalidDescriptor(format!(
+            "MCP server `{name}` in `{}` has a field of the wrong type",
+            source_path.display()
+        ))
+    })?;
 
     // Fail closed if either `enabled: false` OR `disabled: true` is set.
     let enabled = entry.enabled.unwrap_or(true) && !entry.disabled.unwrap_or(false);

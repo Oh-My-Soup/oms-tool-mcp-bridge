@@ -390,7 +390,8 @@ async fn streamable_http_handles_chunked_sse_progress_roots_and_stale_session_re
 
     assert_eq!(client.reconnect_count(), 1);
     assert_eq!(client.session_id().await.as_deref(), Some("sse-session-2"));
-    assert_eq!(client.tools_list_revision(), 1);
+    // One for the reconnect, one for the notification of the server.
+    assert_eq!(client.tools_list_revision(), 2);
     assert_eq!(
         out.details_json["structured_content"],
         json!({ "rendered": true })
@@ -1988,4 +1989,340 @@ async fn legacy_sse_forwards_progress_during_post_handles_direct_body_and_accept
         }),
         "expected progress delivered during open POST without byte counters, got {updates:?}"
     );
+}
+
+/// Gives every connection its own session id, and holds the answer to `tools/call` back until the
+/// test releases it. That answer then repeats the session id that its request carried.
+struct LateSessionBroker {
+    connections: AtomicUsize,
+    stream_senders: Mutex<Vec<StreamSender>>,
+    call_received: tokio::sync::Notify,
+    release_call: tokio::sync::Notify,
+}
+
+impl LateSessionBroker {
+    fn new() -> Self {
+        Self {
+            connections: AtomicUsize::new(0),
+            stream_senders: Mutex::new(Vec::new()),
+            call_received: tokio::sync::Notify::new(),
+            release_call: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn next_session_headers(&self) -> BTreeMap<String, String> {
+        let number = self.connections.fetch_add(1, Ordering::SeqCst) + 1;
+        BTreeMap::from([("Mcp-Session-Id".to_owned(), format!("session-{number}"))])
+    }
+
+    async fn answer(&self, req: &HttpBrokerRequest) -> HttpBrokerResponse {
+        let message: Value = serde_json::from_slice(&req.body).unwrap();
+        let mut response = HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url.clone(),
+            redirect_count: 0,
+        };
+        let result = match message["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "serverInfo": { "name": "late-session", "version": "1.0.0" }
+            }),
+            Some("tools/call") => {
+                self.call_received.notify_one();
+                self.release_call.notified().await;
+                let sent = req.headers["mcp-session-id"].clone();
+                response.headers.insert("Mcp-Session-Id".to_owned(), sent);
+                json!({ "content": [] })
+            }
+            _ => {
+                response.status = 202;
+                return response;
+            }
+        };
+        response.body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": result
+        }))
+        .unwrap();
+        response
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LateSessionBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Ok(self.answer(&req).await)
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let (tx, chunks) = mpsc::channel(4);
+        if req.method == "GET" {
+            tx.send(Ok(b"event: endpoint\ndata: /messages\n\n".to_vec()))
+                .await
+                .unwrap();
+            self.stream_senders.lock().unwrap().push(tx);
+            return Ok(HttpBrokerStreamResponse {
+                status: 200,
+                headers: self.next_session_headers(),
+                final_url: req.url,
+                redirect_count: 0,
+                chunks,
+            });
+        }
+
+        let mut response = self.answer(&req).await;
+        if !req.headers.contains_key("mcp-session-id") {
+            response.headers = self.next_session_headers();
+        }
+        response
+            .headers
+            .insert("Content-Type".to_owned(), "application/json".to_owned());
+        tx.send(Ok(response.body)).await.unwrap();
+        Ok(HttpBrokerStreamResponse {
+            status: response.status,
+            headers: response.headers,
+            final_url: response.final_url,
+            redirect_count: 0,
+            chunks,
+        })
+    }
+}
+
+/// Reconnect while a call waits for its answer, and let the answer arrive afterwards.
+async fn reconnect_during_call(client: Arc<dyn McpTransportClient>, broker: &LateSessionBroker) {
+    let caller = Arc::clone(&client);
+    let call = tokio::spawn(async move { caller.call_tool("slow", json!({})).await });
+    broker.call_received.notified().await;
+    client.reconnect().await.expect("reconnect");
+    broker.release_call.notify_one();
+
+    // The call itself may fail, because its connection is gone.
+    let _outcome = call.await.expect("join call");
+}
+
+#[tokio::test]
+async fn late_answers_do_not_bring_back_a_replaced_session() {
+    let config = McpClientConfig::default().with_reconnect_policy(McpReconnectPolicy {
+        max_attempts: 1,
+        base_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    });
+
+    let broker = Arc::new(LateSessionBroker::new());
+    let streamable = Arc::new(
+        StreamableHttpMcpClient::connect(
+            make_http_principal("late-http", SessionId::new(94), "domain-late-http", false),
+            "https://mcp.example.test/rpc",
+            broker.clone(),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            config.clone(),
+        )
+        .await
+        .expect("connect streamable HTTP"),
+    );
+    assert_eq!(streamable.session_id().await.as_deref(), Some("session-1"));
+    reconnect_during_call(streamable.clone(), &broker).await;
+    assert_eq!(streamable.session_id().await.as_deref(), Some("session-2"));
+
+    let broker = Arc::new(LateSessionBroker::new());
+    let legacy = Arc::new(
+        LegacySseMcpClient::connect(
+            make_http_principal("late-sse", SessionId::new(95), "domain-late-sse", false),
+            "https://mcp.example.test/sse",
+            broker.clone(),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            config,
+        )
+        .await
+        .expect("connect legacy SSE"),
+    );
+    assert_eq!(legacy.session_id().await.as_deref(), Some("session-1"));
+    reconnect_during_call(legacy.clone(), &broker).await;
+    assert_eq!(legacy.session_id().await.as_deref(), Some("session-2"));
+}
+
+/// Sends a `ping` of its own around the answers, and reports on `replies` which session the client
+/// used for the reply.
+struct PingingBroker {
+    stream: Mutex<Option<StreamSender>>,
+    replies: mpsc::UnboundedSender<Option<String>>,
+    reply_received: tokio::sync::Notify,
+    is_reply_stuck: AtomicBool,
+}
+
+impl PingingBroker {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<Option<String>>) {
+        let (replies, received) = mpsc::unbounded_channel();
+        let broker = Arc::new(Self {
+            stream: Mutex::new(None),
+            replies,
+            reply_received: tokio::sync::Notify::new(),
+            is_reply_stuck: AtomicBool::new(false),
+        });
+        (broker, received)
+    }
+
+    async fn send(&self, message: Value) {
+        let stream = self.stream.lock().unwrap().clone().unwrap();
+        let event = format!("data: {message}\n\n");
+        stream.send(Ok(event.into_bytes())).await.unwrap();
+    }
+
+    async fn ping(&self) {
+        self.send(json!({ "jsonrpc": "2.0", "id": 700, "method": "ping" }))
+            .await;
+    }
+
+    async fn initialize(&self, id: &Value) {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "serverInfo": { "name": "pinging", "version": "1.0.0" }
+            }
+        }))
+        .await;
+    }
+
+    fn open_stream(&self) -> mpsc::Receiver<Result<Vec<u8>, SdkError>> {
+        let (tx, chunks) = mpsc::channel(16);
+        *self.stream.lock().unwrap() = Some(tx);
+        chunks
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for PingingBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let message: Value = serde_json::from_slice(&req.body).unwrap();
+        let answer = json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": { "content": [] }
+        });
+        match message["method"].as_str() {
+            Some("initialize") => self.initialize(&message["id"]).await,
+            Some("tools/call") if message["params"]["name"] == "answer_behind_ping" => {
+                self.is_reply_stuck.store(true, Ordering::SeqCst);
+                self.ping().await;
+                self.send(answer).await;
+            }
+            Some("tools/call") => {
+                // The reply to the ping proves that the client has read the answer before it.
+                self.send(answer).await;
+                self.ping().await;
+                self.reply_received.notified().await;
+                return Err(SdkError::TimedOut(
+                    "the acknowledgement was lost".to_owned(),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                self.replies
+                    .send(req.headers.get("mcp-session-id").cloned())
+                    .unwrap();
+                self.reply_received.notify_one();
+                if self.is_reply_stuck.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+        Ok(HttpBrokerResponse {
+            status: 202,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let chunks = self.open_stream();
+        let mut headers =
+            BTreeMap::from([("Content-Type".to_owned(), "text/event-stream".to_owned())]);
+        if req.method == "GET" {
+            let stream = self.stream.lock().unwrap().clone().unwrap();
+            stream
+                .send(Ok(b"event: endpoint\ndata: /messages\n\n".to_vec()))
+                .await
+                .unwrap();
+        } else {
+            let message: Value = serde_json::from_slice(&req.body).unwrap();
+            if message["method"] == "initialize" {
+                headers.insert("Mcp-Session-Id".to_owned(), "session-new".to_owned());
+                self.ping().await;
+                self.initialize(&message["id"]).await;
+            }
+        }
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_reply_during_initialize_uses_the_new_session() {
+    let (broker, mut replies) = PingingBroker::new();
+    StreamableHttpMcpClient::connect(
+        make_http_principal("ping-http", SessionId::new(96), "domain-ping-http", false),
+        "https://mcp.example.test/rpc",
+        broker,
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        McpClientConfig::default(),
+    )
+    .await
+    .expect("connect");
+    assert_eq!(
+        replies.recv().await.unwrap().as_deref(),
+        Some("session-new")
+    );
+}
+
+#[tokio::test]
+async fn legacy_sse_answers_survive_slow_replies_and_lost_acknowledgements() {
+    let (broker, _replies) = PingingBroker::new();
+    let client = LegacySseMcpClient::connect(
+        make_http_principal("ping-sse", SessionId::new(97), "domain-ping-sse", false),
+        "https://mcp.example.test/sse",
+        broker,
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        McpClientConfig::default()
+            .with_request_timeout(Duration::from_secs(3))
+            .with_reconnect_policy(McpReconnectPolicy::disabled()),
+    )
+    .await
+    .expect("connect");
+
+    for tool in ["lost_acknowledgement", "answer_behind_ping"] {
+        let result = client.call_tool(tool, json!({})).await;
+        assert!(result.is_ok(), "{tool}: {result:?}");
+    }
 }

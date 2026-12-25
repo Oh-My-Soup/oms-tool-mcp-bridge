@@ -4,7 +4,7 @@
 use std::{
     ffi::{OsStr, OsString},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
@@ -87,6 +87,36 @@ const SERVER_STDIO: StdioConfig = StdioConfig::Custom {
 
 type StdioPipe = JsonRpcPipe<ChildStdin, ChildStdout>;
 
+/// A server process that no client owns yet. Dropping it ends the process, also if the caller
+/// cancels the start: the principal shares the slot and would keep the process running.
+struct StartingChild {
+    slot: ChildSlot,
+    is_started: bool,
+}
+
+impl StartingChild {
+    fn into_started(mut self) -> ChildSlot {
+        self.is_started = true;
+        Arc::clone(&self.slot)
+    }
+}
+
+impl Drop for StartingChild {
+    fn drop(&mut self) {
+        if !self.is_started {
+            end_child(&self.slot);
+        }
+    }
+}
+
+/// End the process by taking it out of the shared slot. If somebody holds the lock, the process is
+/// being killed already.
+fn end_child(slot: &ChildSlot) {
+    if let Ok(mut child) = slot.try_lock() {
+        drop(child.take());
+    }
+}
+
 /// Confined NDJSON JSON-RPC 2.0 MCP client over stdin/stdout.
 ///
 /// Spawns the child server strictly through [`oms_confinement::spawn_confined_with_stdio`] with
@@ -127,7 +157,7 @@ impl StdioMcpClient {
             .collect();
         let notifications = Arc::new(McpNotificationHub::new());
 
-        let (child_slot, pid, mut pipe) = spawn_child_and_pipe(
+        let (child, pid, mut pipe) = spawn_child_and_pipe(
             &principal,
             &policy,
             &args_owned,
@@ -136,14 +166,7 @@ impl StdioMcpClient {
         )
         .await?;
 
-        let init_result = initialize_pipe(&principal, &config, &mut pipe).await;
-        let server_info = match init_result {
-            Ok(info) => info,
-            Err(err) => {
-                kill_child_slot(&child_slot).await;
-                return Err(err);
-            }
-        };
+        let server_info = initialize_pipe(&principal, &config, &mut pipe).await?;
 
         Ok(Self {
             principal,
@@ -151,7 +174,7 @@ impl StdioMcpClient {
             args: args_owned,
             config,
             server_info,
-            child: StdMutex::new(child_slot),
+            child: StdMutex::new(child.into_started()),
             pid: AtomicU32::new(pid),
             pipe: Mutex::new(pipe),
             notifications,
@@ -173,9 +196,13 @@ impl StdioMcpClient {
 
     /// Immediately terminate the confined MCP child process tree and disable auto-reconnect.
     pub async fn kill_child(&self) -> Result<(), McpError> {
-        self.explicitly_killed.store(true, Ordering::SeqCst);
-        self.disconnected.store(true, Ordering::SeqCst);
-        let slot = self.current_child_slot();
+        let slot = {
+            let current = self.lock_child();
+            // Under the lock, so that a reconnect either sees this or has installed its child.
+            self.explicitly_killed.store(true, Ordering::SeqCst);
+            self.disconnected.store(true, Ordering::SeqCst);
+            Arc::clone(&current)
+        };
         let mut guard = slot.lock().await;
         if let Some(child) = guard.as_mut() {
             child.kill_tree().await.map_err(|error| {
@@ -186,23 +213,30 @@ impl StdioMcpClient {
         Ok(())
     }
 
-    fn current_child_slot(&self) -> ChildSlot {
-        self.child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    fn lock_child(&self) -> StdMutexGuard<'_, ChildSlot> {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn swap_child_slot(&self, next: ChildSlot) -> ChildSlot {
-        let mut guard = self
-            .child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::replace(&mut *guard, next)
+    /// Make `next` the server of this client and return the one before it. Fails, and ends `next`,
+    /// if [`Self::kill_child`] was called while it started.
+    fn install_child(&self, next: StartingChild) -> Result<ChildSlot, McpError> {
+        let mut current = self.lock_child();
+        self.check_not_killed()?;
+        self.disconnected.store(false, Ordering::SeqCst);
+        Ok(std::mem::replace(&mut *current, next.into_started()))
+    }
+
+    fn check_not_killed(&self) -> Result<(), McpError> {
+        if self.explicitly_killed.load(Ordering::SeqCst) {
+            return Err(McpError::TransportClosed(
+                "MCP server was stopped on request".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     async fn is_child_exited(&self) -> bool {
-        let slot = self.current_child_slot();
+        let slot = Arc::clone(&self.lock_child());
         let mut guard = slot.lock().await;
         match guard.as_mut() {
             None => true,
@@ -242,6 +276,7 @@ impl StdioMcpClient {
                 tokio::time::sleep(delay).await;
             }
             self.principal.check_active()?;
+            self.check_not_killed()?;
 
             match self.respawn_locked(pipe_guard).await {
                 Ok(()) => return Ok(()),
@@ -261,7 +296,7 @@ impl StdioMcpClient {
 
     async fn respawn_locked(&self, pipe_guard: &mut StdioPipe) -> Result<(), McpError> {
         self.principal.check_active()?;
-        let (new_slot, new_pid, mut new_pipe) = spawn_child_and_pipe(
+        let (new_child, new_pid, mut new_pipe) = spawn_child_and_pipe(
             &self.principal,
             &self.policy,
             &self.args,
@@ -270,18 +305,14 @@ impl StdioMcpClient {
         )
         .await?;
 
-        if let Err(err) = initialize_pipe(&self.principal, &self.config, &mut new_pipe).await {
-            kill_child_slot(&new_slot).await;
-            return Err(err);
-        }
+        initialize_pipe(&self.principal, &self.config, &mut new_pipe).await?;
 
-        let old_slot = self.swap_child_slot(new_slot);
-        kill_child_slot(&old_slot).await;
+        let old_slot = self.install_child(new_child)?;
         *pipe_guard = new_pipe;
         self.pid.store(new_pid, Ordering::SeqCst);
-        self.disconnected.store(false, Ordering::SeqCst);
-        self.explicitly_killed.store(false, Ordering::SeqCst);
+        kill_child_slot(&old_slot).await;
         self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+        self.notifications.announce_new_session();
         Ok(())
     }
 
@@ -372,7 +403,7 @@ async fn spawn_child_and_pipe(
     args: &[OsString],
     config: &McpClientConfig,
     notifications: Arc<McpNotificationHub>,
-) -> Result<(ChildSlot, u32, StdioPipe), McpError> {
+) -> Result<(StartingChild, u32, StdioPipe), McpError> {
     principal.check_active()?;
     validate_zero_ambient_confinement(principal, policy)?;
 
@@ -385,8 +416,11 @@ async fn spawn_child_and_pipe(
         McpError::TransportClosed("confined MCP server missing piped stdout".to_owned())
     })?;
 
-    let child_slot = Arc::new(Mutex::new(Some(child)));
-    principal.attach_child(Arc::clone(&child_slot)).await?;
+    let child = StartingChild {
+        slot: Arc::new(Mutex::new(Some(child))),
+        is_started: false,
+    };
+    principal.attach_child(Arc::clone(&child.slot)).await?;
 
     let pipe = JsonRpcPipe::with_options(
         stdin,
@@ -396,7 +430,7 @@ async fn spawn_child_and_pipe(
         principal.granted_caps.flags.fs_read,
         notifications,
     );
-    Ok((child_slot, pid, pipe))
+    Ok((child, pid, pipe))
 }
 
 #[expect(
@@ -484,13 +518,8 @@ async fn kill_child_slot(slot: &ChildSlot) {
 
 impl Drop for StdioMcpClient {
     fn drop(&mut self) {
-        // The principal can outlive this client, so the child must leave the shared slot. If
-        // somebody holds the lock, the child is being killed already.
-        if let Ok(slot_guard) = self.child.try_lock() {
-            if let Ok(mut child) = slot_guard.try_lock() {
-                drop(child.take());
-            }
-        }
+        // The principal can outlive this client, so the child must leave the shared slot.
+        end_child(&self.lock_child());
     }
 }
 
@@ -543,6 +572,8 @@ impl McpTransportClient for StdioMcpClient {
     async fn reconnect(&self) -> Result<(), McpError> {
         self.principal.check_active()?;
         let mut pipe = self.pipe.lock().await;
+        // The caller wants the server back, also after `kill_child`.
+        self.explicitly_killed.store(false, Ordering::SeqCst);
         self.respawn_locked(&mut pipe).await
     }
 }

@@ -386,6 +386,8 @@ fn main() {
         next_server_req_id: 9000,
     };
 
+    let is_mute = cli_args.iter().any(|arg| arg == "--no-answers");
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -401,7 +403,7 @@ fn main() {
             break;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_mute {
             continue;
         }
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {

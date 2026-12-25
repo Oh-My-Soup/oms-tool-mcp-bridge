@@ -160,11 +160,10 @@ pub(super) fn parse_call_result(result: Value, max_media_bytes: usize) -> McpCal
                     });
                 }
                 Some("audio") => {
+                    let raw_mime = item.get("mimeType").and_then(Value::as_str);
                     map_binary_media(
                         item.get("data").and_then(Value::as_str),
-                        item.get("mimeType")
-                            .and_then(Value::as_str)
-                            .unwrap_or("application/octet-stream"),
+                        &sanitize_mime_label(raw_mime.unwrap_or_default()),
                         &format!("mcp-audio-{idx}"),
                         Some("audio".to_owned()),
                         effective_media_cap,
@@ -175,7 +174,7 @@ pub(super) fn parse_call_result(result: Value, max_media_bytes: usize) -> McpCal
                     );
                 }
                 other => {
-                    let label = other.unwrap_or("unknown");
+                    let label = sanitize_label(other.unwrap_or("unknown"));
                     content.push(ContentBlock::Text {
                         text: format!("[Unsupported MCP content block type `{label}`]"),
                     });
@@ -492,13 +491,17 @@ fn decode_base64_bounded(raw: &str, max_decoded_bytes: usize) -> Result<Vec<u8>,
     Ok(decoded)
 }
 
-fn sanitize_mime_label(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
+/// A short label that a server sent, without control characters.
+fn sanitize_label(raw: &str) -> String {
+    raw.trim()
         .chars()
         .take(128)
         .filter(|ch| !ch.is_control())
-        .collect();
+        .collect()
+}
+
+fn sanitize_mime_label(raw: &str) -> String {
+    let cleaned = sanitize_label(raw);
     if cleaned.is_empty() {
         "application/octet-stream".to_owned()
     } else {
@@ -723,6 +726,37 @@ mod tests {
             "SVG must not be emitted as inline ImageRef: {:?}",
             parsed.content
         );
+    }
+
+    #[test]
+    fn audio_type_and_unknown_block_type_are_sanitized_and_bounded() {
+        let hostile = format!("audio/wav\u{1b}[31m\r\n{}", "x".repeat(10_000));
+        let parsed = parse_call_result(
+            json!({
+                "content": [
+                    { "type": "audio", "data": encode_base64(b"RIFF"), "mimeType": hostile },
+                    { "type": hostile }
+                ]
+            }),
+            MAX_INLINE_IMAGE_BYTES,
+        );
+
+        let ContentBlock::ArtifactRef { media_type, .. } = &parsed.content[0] else {
+            panic!("expected an artifact, got {:?}", parsed.content[0]);
+        };
+        let ContentBlock::Text { text } = &parsed.content[1] else {
+            panic!("expected text, got {:?}", parsed.content[1]);
+        };
+        for shown in [
+            media_type,
+            &parsed.artifacts[0].media_type,
+            &parsed.media_payloads[0].media_type,
+            text,
+        ] {
+            assert!(shown.contains("audio/wav"), "{shown:?}");
+            assert!(shown.len() < 256, "{} bytes", shown.len());
+            assert!(!shown.contains(char::is_control), "{shown:?}");
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use oms_sdk::{HttpCredentialBroker, ProgressReporter};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex, broadcast, mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 
 use self::{
@@ -44,13 +44,17 @@ use super::{
     },
     response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
     roots::{answer_server_request, client_initialize_capabilities},
-    sse_framing::{find_header_case_insensitive, validate_mcp_session_id},
+    sse_framing::session_id_from_headers,
     streamable_http::HttpBrokerEpochs,
 };
 use crate::{error::McpError, scope::McpServerPrincipal};
 
 /// Maximum concurrent in-flight JSON-RPC requests tracked per legacy SSE client (`CS-37`).
 const MAX_PENDING_REQUESTS: usize = 256;
+
+/// Maximum replies to server requests that may be on their way at once, further ones are dropped
+/// (`CS-37`).
+const MAX_PENDING_REPLIES: usize = 16;
 
 struct LegacySseStreamState {
     /// Monotonically increasing generation assigned to each opened SSE reader task.
@@ -61,6 +65,9 @@ struct LegacySseStreamState {
     ready_generation: u64,
     /// Same-origin POST endpoint URL for `connected_generation`.
     post_endpoint_url: Option<String>,
+    /// `Mcp-Session-Id` of `active_generation`. Kept here so that a new generation and its session
+    /// id appear together.
+    mcp_session_id: Option<String>,
 }
 
 struct RpcFailure {
@@ -97,7 +104,6 @@ struct LegacySseShared {
     epochs: HttpBrokerEpochs,
     config: McpClientConfig,
     stream_state: StdMutex<LegacySseStreamState>,
-    mcp_session_id: Mutex<Option<String>>,
     pending: StdMutex<HashMap<u64, PendingEntry>>,
     notifications: Arc<McpNotificationHub>,
 }
@@ -143,7 +149,7 @@ impl LegacySseShared {
         })
     }
 
-    async fn build_post_request(
+    fn build_post_request(
         &self,
         endpoint_url: &str,
         payload: &Value,
@@ -157,7 +163,7 @@ impl LegacySseShared {
             "accept".to_owned(),
             "application/json, text/event-stream".to_owned(),
         );
-        if let Some(sid) = self.mcp_session_id.lock().await.clone() {
+        if let Some(sid) = self.lock_stream_state().mcp_session_id.clone() {
             headers.insert("mcp-session-id".to_owned(), sid);
         }
         self.build_broker_request(
@@ -184,24 +190,20 @@ impl LegacySseShared {
         )
     }
 
-    async fn replace_session_id(&self, headers: &BTreeMap<String, String>) -> Result<(), McpError> {
-        let next_sid = match find_header_case_insensitive(headers, "mcp-session-id") {
-            Some(sid) if !sid.is_empty() => {
-                validate_mcp_session_id(sid)?;
-                Some(sid.to_owned())
-            }
-            _ => None,
+    /// Store the session id of a response to a request of `sent_generation`.
+    fn capture_session_id(
+        &self,
+        headers: &BTreeMap<String, String>,
+        sent_generation: u64,
+    ) -> Result<(), McpError> {
+        let Some(sid) = session_id_from_headers(headers)? else {
+            return Ok(());
         };
-        *self.mcp_session_id.lock().await = next_sid;
-        Ok(())
-    }
 
-    async fn capture_session_id(&self, headers: &BTreeMap<String, String>) -> Result<(), McpError> {
-        if let Some(sid) = find_header_case_insensitive(headers, "mcp-session-id") {
-            if !sid.is_empty() {
-                validate_mcp_session_id(sid)?;
-                *self.mcp_session_id.lock().await = Some(sid.to_owned());
-            }
+        let mut state = self.lock_stream_state();
+        // A late response must not bring back the session that a reconnect has replaced.
+        if state.active_generation == sent_generation {
+            state.mcp_session_id = Some(sid);
         }
         Ok(())
     }
@@ -230,7 +232,36 @@ impl LegacySseShared {
         }
     }
 
-    async fn dispatch_message(&self, generation: u64, message: Value) {
+    /// Send the reply to a server request in the background: the reader that calls this must stay
+    /// free for the answers behind the request.
+    fn send_reply(&self, generation: u64, reply: &Value, replies: &mut JoinSet<()>) {
+        let endpoint = {
+            let state = self.lock_stream_state();
+            state
+                .post_endpoint_url
+                .clone()
+                .filter(|_| state.connected_generation == Some(generation))
+        };
+        let Some(Ok(request)) = endpoint.map(|endpoint| self.build_post_request(&endpoint, reply))
+        else {
+            return;
+        };
+
+        while replies.try_join_next().is_some() {}
+        if replies.len() >= MAX_PENDING_REPLIES {
+            return;
+        }
+        let broker = Arc::clone(&self.broker);
+        replies.spawn(async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort reply to server-to-client request over legacy SSE"
+            )]
+            let _ = broker.execute_http(request).await;
+        });
+    }
+
+    fn dispatch_message(&self, generation: u64, message: &Value, replies: &mut JoinSet<()>) {
         if let Some(method_val) = message.get("method") {
             if let Some(server_id) = message.get("id") {
                 let reply = answer_server_request(
@@ -239,23 +270,7 @@ impl LegacySseShared {
                     Some(&self.config.authorized_roots),
                     self.principal.granted_caps.flags.fs_read,
                 );
-                let endpoint = {
-                    let state = self.lock_stream_state();
-                    if state.connected_generation == Some(generation) {
-                        state.post_endpoint_url.clone()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(endpoint) = endpoint {
-                    if let Ok(req) = self.build_post_request(&endpoint, &reply).await {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort reply to server-to-client request over legacy SSE"
-                        )]
-                        let _ = self.broker.execute_http(req).await;
-                    }
-                }
+                self.send_reply(generation, &reply, replies);
                 return;
             }
             if let Some(method_str) = method_val.as_str() {
@@ -302,7 +317,7 @@ impl LegacySseShared {
             }
         };
         if let Some(pending) = entry {
-            let outcome = extract_jsonrpc_result(&message);
+            let outcome = extract_jsonrpc_result(message);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "caller may have already timed out or dropped its receiver"
@@ -362,8 +377,8 @@ impl LegacySseMcpClient {
                 connected_generation: None,
                 ready_generation: 0,
                 post_endpoint_url: None,
+                mcp_session_id: None,
             }),
-            mcp_session_id: Mutex::new(None),
             pending: StdMutex::new(HashMap::new()),
             notifications: Arc::new(McpNotificationHub::new()),
         });
@@ -394,8 +409,8 @@ impl LegacySseMcpClient {
     }
 
     /// Current tracked `Mcp-Session-Id` header value, if supplied by the server.
-    pub async fn session_id(&self) -> Option<String> {
-        self.shared.mcp_session_id.lock().await.clone()
+    pub fn session_id(&self) -> impl std::future::Future<Output = Option<String>> {
+        std::future::ready(self.shared.lock_stream_state().mcp_session_id.clone())
     }
 
     /// Number of successful bounded reconnects performed by this client.
@@ -469,7 +484,7 @@ impl LegacySseMcpClient {
                 resp.status
             )));
         }
-        self.shared.replace_session_id(&resp.headers).await?;
+        let session_id = session_id_from_headers(&resp.headers)?;
 
         let generation = {
             let mut state = self.shared.lock_stream_state();
@@ -477,6 +492,7 @@ impl LegacySseMcpClient {
             state.active_generation = next_gen;
             state.connected_generation = None;
             state.post_endpoint_url = None;
+            state.mcp_session_id = session_id;
             next_gen
         };
         self.shared
@@ -607,6 +623,7 @@ impl LegacySseMcpClient {
             match self.reconnect_once().await {
                 Ok(()) => {
                     self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+                    self.shared.notifications.announce_new_session();
                     return Ok(());
                 }
                 Err(err @ McpError::Revoked { .. }) => return Err(err),
@@ -637,7 +654,7 @@ impl LegacySseMcpClient {
             "method": method,
             "params": params,
         });
-        let req = self.shared.build_post_request(&endpoint, &payload).await?;
+        let req = self.shared.build_post_request(&endpoint, &payload)?;
         let resp = self
             .shared
             .broker
@@ -650,8 +667,7 @@ impl LegacySseMcpClient {
                 resp.status
             )));
         }
-        self.shared.capture_session_id(&resp.headers).await?;
-        Ok(())
+        self.shared.capture_session_id(&resp.headers, generation)
     }
 
     async fn send_rpc_once(
@@ -697,7 +713,7 @@ impl LegacySseMcpClient {
             "params": outgoing_params,
         });
 
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         // Lock ordering: `pending` -> `stream_state` (reader cleanup drops `stream_state` before
         // locking `pending`), eliminating the TOCTOU window between checking connection state and
         // registering the pending oneshot. Both locks are synchronous and never held across await.
@@ -749,7 +765,6 @@ impl LegacySseMcpClient {
             let req = self
                 .shared
                 .build_post_request(&endpoint, &payload)
-                .await
                 .map_err(|error| RpcFailure::not_sent(error, generation))?;
             let post_resp = self
                 .shared
@@ -767,8 +782,7 @@ impl LegacySseMcpClient {
                 ));
             }
             self.shared
-                .capture_session_id(&post_resp.headers)
-                .await
+                .capture_session_id(&post_resp.headers, generation)
                 .map_err(|error| RpcFailure::sent(error, generation))?;
 
             // Hybrid servers may return the JSON-RPC response directly in a 200 OK POST body.
@@ -800,7 +814,16 @@ impl LegacySseMcpClient {
         match post_result {
             Ok(Some(value)) => return Ok(value),
             Ok(None) => {}
-            Err(failure) => return Err(failure),
+            Err(failure) => {
+                // The answer can arrive over the stream although its POST fails.
+                return match rx.try_recv() {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(error @ McpError::JsonRpc { .. })) => {
+                        Err(RpcFailure::sent(error, generation))
+                    }
+                    _ => Err(failure),
+                };
+            }
         }
 
         await_rpc_response_with_progress(
