@@ -561,7 +561,12 @@ impl StreamableHttpMcpClient {
 
         if let Some(frame) = decoder.finish()? {
             if let Some(result) = self
-                .process_sse_data(&frame.data, expected_id, progress_bridge)
+                .process_sse_data(
+                    frame.event.as_deref(),
+                    &frame.data,
+                    expected_id,
+                    progress_bridge,
+                )
                 .await?
             {
                 return Ok(result);
@@ -581,7 +586,12 @@ impl StreamableHttpMcpClient {
     ) -> Result<Option<Value>, McpError> {
         while let Some(frame) = decoder.next_frame()? {
             if let Some(result) = self
-                .process_sse_data(&frame.data, expected_id, progress_bridge.as_deref_mut())
+                .process_sse_data(
+                    frame.event.as_deref(),
+                    &frame.data,
+                    expected_id,
+                    progress_bridge.as_deref_mut(),
+                )
                 .await?
             {
                 return Ok(Some(result));
@@ -592,10 +602,14 @@ impl StreamableHttpMcpClient {
 
     async fn process_sse_data(
         &self,
+        event_name: Option<&str>,
         data: &str,
         expected_id: u64,
         mut progress_bridge: Option<&mut McpProgressBridge>,
     ) -> Result<Option<Value>, McpError> {
+        if !matches!(event_name, None | Some("message")) {
+            return Ok(None);
+        }
         let messages = parse_sse_jsonrpc_messages(data)?;
         let mut matched_result = None;
         for msg in messages {

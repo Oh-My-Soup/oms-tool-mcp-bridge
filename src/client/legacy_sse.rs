@@ -27,7 +27,8 @@ use tokio::{
 use self::{
     pending::{
         MAX_PENDING_PROGRESS_QUEUE, PendingEntry, PendingGuard, PendingProgressSender,
-        ProgressConsumer, await_rpc_response_with_progress,
+        ProgressConsumer, await_post_with_progress, await_rpc_response_with_progress,
+        compute_deadline, timeout_opt,
     },
     reader::run_legacy_sse_reader,
     shared::{LegacySseShared, LegacySseStreamState},
@@ -38,8 +39,8 @@ use super::{
         list_all_resources, read_resource_rpc, subscribe_resource_rpc,
     },
     notifications::{
-        HARD_MAX_PROGRESS_UPDATES_PER_CALL, McpNotificationHub, McpProgressToken,
-        McpServerNotification, attach_progress_token,
+        HARD_MAX_PROGRESS_UPDATES_PER_CALL, McpNotificationHub, McpProgressBridge,
+        McpProgressToken, McpServerNotification, attach_progress_token,
     },
     prompts::{McpPromptInfo, McpPromptResult},
     protocol::{
@@ -236,17 +237,15 @@ impl LegacySseMcpClient {
         }
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
-    )]
     async fn open_sse_stream_once(&self) -> Result<u64, McpError> {
         let req = self.shared.build_get_sse_request()?;
-        let resp = self
-            .shared
-            .broker
-            .execute_http_stream(req)
+        let connect_timeout = self.shared.config.request_timeout;
+        let resp = timeout_opt(connect_timeout, self.shared.broker.execute_http_stream(req))
             .await
+            .map_err(|()| McpError::Timeout {
+                method: "legacy_sse/connect".to_owned(),
+                timeout_ms: u64::try_from(connect_timeout.as_millis()).unwrap_or(u64::MAX),
+            })?
             .map_err(McpError::HttpRequest)?;
         if !(200..300).contains(&resp.status) {
             return Err(http_status_error(
@@ -281,12 +280,12 @@ impl LegacySseMcpClient {
         self.set_reader_task(generation, handle);
 
         let timeout = self.shared.config.request_timeout;
-        let endpoint_result = tokio::time::timeout(timeout, endpoint_rx)
+        let endpoint_result = timeout_opt(timeout, endpoint_rx)
             .await
-            .unwrap_or_else(|_elapsed| {
+            .unwrap_or_else(|()| {
                 Ok(Err(McpError::Timeout {
                     method: "legacy_sse/endpoint".to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                 }))
             })
             .map_err(|_| {
@@ -466,20 +465,19 @@ impl LegacySseMcpClient {
             .config
             .max_progress_updates
             .min(HARD_MAX_PROGRESS_UPDATES_PER_CALL);
-        let (outgoing_params, pending_progress, progress_consumer) = match progress {
+        let (outgoing_params, pending_progress, mut progress_consumer) = match progress {
             Some(reporter) => {
                 let token = McpProgressToken::Number(id);
                 let params_with_token = attach_progress_token(params, &token);
                 let queue_cap = max_updates.clamp(1, MAX_PENDING_PROGRESS_QUEUE);
                 let (prog_tx, prog_rx) = mpsc::channel(queue_cap);
+                let bridge = McpProgressBridge::new(token.clone(), reporter, max_updates);
                 (
                     params_with_token,
                     Some(PendingProgressSender { token, tx: prog_tx }),
                     Some(ProgressConsumer {
-                        reporter,
+                        bridge,
                         rx: prog_rx,
-                        forwarded: 0,
-                        max_updates,
                     }),
                 )
             }
@@ -537,7 +535,10 @@ impl LegacySseMcpClient {
             id,
         };
 
-        let post_result: Result<Option<Value>, RpcFailure> = async {
+        let request_timeout = self.shared.config.request_timeout;
+        let deadline = compute_deadline(request_timeout);
+
+        let post_fut = async {
             let req = self
                 .shared
                 .build_post_request(&endpoint, &payload)
@@ -585,8 +586,10 @@ impl LegacySseMcpClient {
                 }
             }
             Ok(None)
-        }
-        .await;
+        };
+
+        let post_result =
+            await_post_with_progress(post_fut, deadline, &mut progress_consumer).await;
 
         match post_result {
             Ok(Some(value)) => return Ok(value),
@@ -597,7 +600,8 @@ impl LegacySseMcpClient {
         await_rpc_response_with_progress(
             method,
             generation,
-            self.shared.config.request_timeout,
+            request_timeout,
+            deadline,
             rx,
             progress_consumer,
         )

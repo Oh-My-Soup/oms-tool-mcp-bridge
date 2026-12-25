@@ -274,6 +274,7 @@ impl HttpCredentialBroker for StreamableSseBroker {
                 format!(
                     concat!(
                         ": keepalive\n\n",
+                        "event: heartbeat\ndata: not-json-rpc-heartbeat\n\n",
                         "event: message\ndata: {}\n\n",
                         "event: message\ndata: {}\n\n",
                         "event: message\ndata: {}\n\n",
@@ -411,10 +412,13 @@ async fn streamable_http_handles_chunked_sse_progress_roots_and_stale_session_re
 
     let progress_updates = sink.snapshot();
     assert!(
-        progress_updates
-            .iter()
-            .any(|upd| upd.message.contains("streaming chunk") && upd.bytes_processed == Some(2)),
-        "expected progress update, got {progress_updates:?}"
+        progress_updates.iter().any(|upd| {
+            upd.message.contains("streaming chunk")
+                && upd.message.contains("(2/4)")
+                && upd.bytes_processed.is_none()
+                && upd.total_bytes.is_none()
+        }),
+        "expected progress update without byte counters, got {progress_updates:?}"
     );
 
     let replies = broker.seen_server_replies.lock().unwrap().clone();
@@ -1635,5 +1639,353 @@ async fn legacy_sse_stalled_progress_sink_does_not_block_reader_or_sibling_calls
     assert!(
         matches!(slow_err, McpError::Timeout { .. }),
         "expected Timeout for stalled progress call, got {slow_err:?}"
+    );
+}
+
+struct StalledHeadersLegacyBroker;
+
+#[async_trait]
+impl HttpCredentialBroker for StalledHeadersLegacyBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "POST should never be reached when GET SSE headers stall".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        _req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        std::future::pending::<Result<HttpBrokerStreamResponse, SdkError>>().await
+    }
+}
+
+#[tokio::test]
+async fn legacy_sse_connect_times_out_at_request_timeout_when_headers_stall() {
+    let principal = make_http_principal(
+        "stall-hdr-sse",
+        SessionId::new(91),
+        "domain-stall-hdr",
+        false,
+    );
+    let config = McpClientConfig::default()
+        .with_request_timeout(Duration::from_millis(80))
+        .with_sse_stream_idle_timeout(Duration::from_secs(300))
+        .with_reconnect_policy(McpReconnectPolicy::disabled());
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        LegacySseMcpClient::connect(
+            principal,
+            "https://mcp.example.test/sse",
+            Arc::new(StalledHeadersLegacyBroker),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            config,
+        ),
+    )
+    .await
+    .expect("connect must fail at request_timeout, not wait 5 minutes for sse_stream_idle_timeout")
+    .err()
+    .expect("stalled headers must time out");
+
+    assert!(
+        matches!(
+            err,
+            McpError::Timeout {
+                ref method,
+                timeout_ms: 80
+            } if method == "legacy_sse/connect"
+        ),
+        "expected legacy_sse/connect Timeout(80ms), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_sse_response_wins_over_stalled_progress_sink() {
+    let principal = make_http_principal("win-sse", SessionId::new(92), "domain-win-sse", false);
+    let broker = Arc::new(IdleTimeoutEnforcingLegacyBroker::new());
+
+    let config = McpClientConfig::default()
+        .with_request_timeout(Duration::from_secs(2))
+        .with_sse_stream_idle_timeout(Duration::from_secs(5))
+        .with_reconnect_policy(McpReconnectPolicy::disabled());
+
+    let client = Arc::new(
+        LegacySseMcpClient::connect(
+            principal,
+            "https://mcp.example.test/sse",
+            broker.clone(),
+            None,
+            None,
+            None,
+            HttpBrokerEpochs::default(),
+            config,
+        )
+        .await
+        .expect("connect succeeds"),
+    );
+
+    let stalled_sink = Arc::new(StalledProgressSink {
+        entered: tokio::sync::Notify::new(),
+    });
+    let entered_wait = stalled_sink.entered.notified();
+    let stalled_sink_clone = Arc::clone(&stalled_sink);
+    let reporter = ProgressReporter::new(LogicalCallId::new(502), stalled_sink_clone);
+
+    let call_client = Arc::clone(&client);
+    let call_task = tokio::spawn(async move {
+        call_client
+            .call_tool_with_progress("stalled_progress", json!({}), Some(reporter))
+            .await
+    });
+
+    // Wait until the caller is actively stalled inside `ProgressSink::report`.
+    tokio::time::timeout(Duration::from_secs(1), entered_wait)
+        .await
+        .expect("progress sink must be entered");
+
+    // Now deliver the JSON-RPC response (`id = 2`, after `initialize = 1`) over the SSE stream.
+    let tx = broker.source_tx.lock().unwrap().clone().unwrap();
+    let response_event = format!(
+        "event: message\ndata: {}\n\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "content": [{ "type": "text", "text": "completed-despite-stalled-sink" }],
+                "isError": false
+            }
+        })
+    );
+    tx.send(response_event.into_bytes()).await.unwrap();
+
+    // The response must win promptly instead of timing out with unknown outcome.
+    let res = tokio::time::timeout(Duration::from_millis(500), call_task)
+        .await
+        .expect("arrived response must win promptly over stalled progress sink")
+        .expect("task joins cleanly")
+        .expect("tool call must succeed once response arrives");
+    assert_eq!(
+        res.content,
+        vec![ContentBlock::Text {
+            text: "completed-despite-stalled-sink".to_owned(),
+        }]
+    );
+}
+
+struct NotifyingProgressSink {
+    updates: Mutex<Vec<ToolProgressUpdate>>,
+    on_update: tokio::sync::Notify,
+}
+
+impl NotifyingProgressSink {
+    fn new() -> Self {
+        Self {
+            updates: Mutex::new(Vec::new()),
+            on_update: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<ToolProgressUpdate> {
+        self.updates.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ProgressSink for NotifyingProgressSink {
+    async fn report(&self, update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        self.updates.lock().unwrap().push(update);
+        self.on_update.notify_waiters();
+        Ok(())
+    }
+}
+
+struct DirectPostProgressLegacyBroker {
+    stream_tx: Mutex<Option<StreamSender>>,
+    first_progress_seen: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for DirectPostProgressLegacyBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let id = parsed.get("id").cloned();
+
+        if method == "initialize" {
+            let tx = self.stream_tx.lock().unwrap().clone().unwrap();
+            let event = format!(
+                "event: message\ndata: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "serverInfo": { "name": "direct-post-sse", "version": "1.0.0" }
+                    }
+                })
+            );
+            tx.send(Ok(event.into_bytes())).await.unwrap();
+            return Ok(HttpBrokerResponse {
+                status: 202,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                final_url: req.url,
+                redirect_count: 0,
+            });
+        }
+
+        if method == "tools/call" {
+            let token = parsed
+                .pointer("/params/_meta/progressToken")
+                .cloned()
+                .unwrap_or(json!(0));
+            let tx = self.stream_tx.lock().unwrap().clone().unwrap();
+            let first = format!(
+                "event: message\ndata: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": token,
+                        "progress": 1,
+                        "total": 2,
+                        "message": "while post open"
+                    }
+                })
+            );
+            tx.send(Ok(first.into_bytes())).await.unwrap();
+
+            // Do not return the POST response until the caller has already received the first
+            // progress update concurrently while POST is still in flight.
+            tokio::time::timeout(Duration::from_secs(2), self.first_progress_seen.notified())
+                .await
+                .expect("progress must be forwarded while POST is still open");
+
+            let mut headers = BTreeMap::new();
+            headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": "direct-post-ok" }],
+                    "isError": false
+                }
+            }))
+            .unwrap();
+            return Ok(HttpBrokerResponse {
+                status: 200,
+                headers,
+                body,
+                final_url: req.url,
+                redirect_count: 0,
+            });
+        }
+
+        Ok(HttpBrokerResponse {
+            status: 202,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let (tx, rx) = mpsc::channel(16);
+        tx.send(Ok(b"event: endpoint\ndata: /messages\n\n".to_vec()))
+            .await
+            .unwrap();
+        *self.stream_tx.lock().unwrap() = Some(tx);
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), "text/event-stream".to_owned());
+        Ok(HttpBrokerStreamResponse {
+            status: 200,
+            headers,
+            final_url: req.url,
+            redirect_count: 0,
+            chunks: rx,
+        })
+    }
+}
+
+#[tokio::test]
+async fn legacy_sse_forwards_progress_during_post_handles_direct_body_and_accepts_duration_max() {
+    let principal = make_http_principal(
+        "direct-post-sse",
+        SessionId::new(93),
+        "domain-direct-post",
+        false,
+    );
+    let sink = Arc::new(NotifyingProgressSink::new());
+    let first_progress_seen = Arc::new(tokio::sync::Notify::new());
+    let broker = Arc::new(DirectPostProgressLegacyBroker {
+        stream_tx: Mutex::new(None),
+        first_progress_seen: Arc::clone(&first_progress_seen),
+    });
+
+    // `Duration::MAX` must wait without panicking on `Instant + timeout` overflow (`CS-35`).
+    let config = McpClientConfig::default()
+        .with_request_timeout(Duration::MAX)
+        .with_reconnect_policy(McpReconnectPolicy::disabled());
+
+    let client = LegacySseMcpClient::connect(
+        principal,
+        "https://mcp.example.test/sse",
+        broker,
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        config,
+    )
+    .await
+    .expect("connect with Duration::MAX timeout must succeed without panic");
+
+    let sink_observer = Arc::clone(&sink);
+    let notify_broker = Arc::clone(&first_progress_seen);
+    let waiter = tokio::spawn(async move {
+        loop {
+            if !sink_observer.snapshot().is_empty() {
+                notify_broker.notify_one();
+                break;
+            }
+            sink_observer.on_update.notified().await;
+        }
+    });
+
+    let sink_clone = Arc::clone(&sink);
+    let reporter = ProgressReporter::new(LogicalCallId::new(503), sink_clone);
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call_tool_with_progress("direct_post", json!({}), Some(reporter)),
+    )
+    .await
+    .expect("direct POST call must finish promptly once progress arrives")
+    .expect("direct POST call must succeed");
+
+    waiter.await.unwrap();
+    assert_eq!(
+        res.content,
+        vec![ContentBlock::Text {
+            text: "direct-post-ok".to_owned(),
+        }]
+    );
+    let updates = sink.snapshot();
+    assert!(
+        updates.iter().any(|upd| {
+            upd.message.contains("while post open")
+                && upd.message.contains("(1/2)")
+                && upd.bytes_processed.is_none()
+                && upd.total_bytes.is_none()
+        }),
+        "expected progress delivered during open POST without byte counters, got {updates:?}"
     );
 }

@@ -62,10 +62,6 @@ impl LegacySseShared {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "only a timeout beyond u64::MAX milliseconds (584 million years) would truncate"
-    )]
     fn build_broker_request(
         &self,
         method: &str,
@@ -81,7 +77,9 @@ impl LegacySseShared {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         // Never send `0`, which the HTTP broker interprets as its default 30-second timeout.
-        let timeout_ms = (timeout.as_millis() as u64).max(1);
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         Ok(HttpBrokerRequest {
             method: method.to_owned(),
             url,
@@ -233,9 +231,7 @@ impl LegacySseShared {
                                 if progress.token == parsed.token {
                                     // Non-blocking enqueue so a slow host progress sink can never
                                     // stall the SSE reader or block sibling RPC calls (`CS-37`).
-                                    if progress.tx.try_send(parsed).is_err() {
-                                        // Bounded channel full or call already finished; drop per CS-37.
-                                    }
+                                    drop(progress.tx.try_send(parsed));
                                     break;
                                 }
                             }

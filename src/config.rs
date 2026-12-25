@@ -1,9 +1,9 @@
-//! `.mcp.json` / `mcp.json` discovery, project consent gate (`R13`), environment-variable
-//! reference parsing/expansion, and explicit allowlist (`only_mcp`) filtering.
+//! `.mcp.json` / `mcp.json` discovery, fail-closed project consent gate (`CS-34`),
+//! environment-variable reference parsing/expansion, and explicit allowlist (`only_mcp`) filtering.
 //!
 //! # Security Guarantees
 //! - Project-scoped MCP server configurations (`.oms/mcp.json`, `.mcp.json`, `mcp.json` under
-//!   `workspace_root`) are **skipped fail-closed** unless `enable_project_config == true` (`R13`).
+//!   `workspace_root`) are **skipped fail-closed** unless `enable_project_config == true` (`CS-34`).
 //!   When disabled, project entries are never parsed, merged, or allowed to shadow user entries.
 //! - Config files are read through [`oms_platform_fs_safe::ConfinedRoot`] with explicit byte caps
 //!   ([`MAX_MCP_CONFIG_BYTES`]), rejecting symlinks escaping the config root (`CS-34`, `CS-37`).
@@ -334,7 +334,7 @@ pub struct DiscoveredMcpConfigs {
     /// Server names suppressed by `enabled: false`, `disabled: true`, or `disabledServers`.
     pub disabled_servers: BTreeSet<String>,
     /// Project config files present under `workspace_root` that were skipped because
-    /// `enable_project_config == false` (`R13`).
+    /// `enable_project_config == false` (fail-closed project consent, `CS-34`).
     pub skipped_project_configs: Vec<PathBuf>,
     /// Enabled server names excluded by an explicit `only_mcp` allowlist.
     pub filtered_out_servers: BTreeSet<String>,
@@ -387,7 +387,7 @@ impl DiscoveredMcpConfigs {
 /// Discover MCP server configurations from `user_config_dir` and `workspace_root`.
 ///
 /// Project-scoped configs under `workspace_root` (`.oms/mcp.json`, `.mcp.json`, `mcp.json`)
-/// are strictly skipped fail-closed unless `enable_project_config == true` (`R13`).
+/// are strictly skipped fail-closed unless `enable_project_config == true` (`CS-34`).
 pub fn discover_mcp_configs(
     workspace_root: Option<&Path>,
     user_config_dir: Option<&Path>,
@@ -565,7 +565,7 @@ fn load_scope_dir(
 }
 
 fn collect_skipped_project_configs(project_dir: &Path, skipped: &mut Vec<PathBuf>) {
-    // Unconsented workspace entries are untrusted (`R13`): inspection is strictly best-effort so
+    // Unconsented workspace entries are untrusted (`CS-34`): inspection is strictly best-effort so
     // an untrusted `.oms` file, symlink, or unreadable entry can never break user-scope discovery.
     let Ok(confined) = ConfinedRoot::open(project_dir) else {
         return;
