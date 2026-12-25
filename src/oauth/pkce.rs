@@ -8,8 +8,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oms_contracts::{AuthorizationDomain, SecretHandleId, SessionId};
 use oms_sdk::HttpCredentialBroker;
 use sha2::{Digest, Sha256};
-use url::{Url, form_urlencoded};
-use zeroize::Zeroize;
+use url::Url;
+use zeroize::Zeroizing;
 
 pub use super::token_exchange::refresh_oauth_token_handle;
 use super::{
@@ -19,8 +19,7 @@ use super::{
     },
     dcr::{DynamicClientRegistrationRequest, register_dynamic_client},
     token_exchange::{
-        ZeroizeBytes, estimate_encoded_form_capacity, filter_resource_indicator,
-        post_token_request, sanitize_short_diagnostic,
+        SecretFormBody, filter_resource_indicator, post_token_request, sanitize_short_diagnostic,
     },
     url_guard::{OAuthUrlPolicy, validate_oauth_redirect_uri, validate_oauth_url},
 };
@@ -67,20 +66,18 @@ impl fmt::Display for PkcePair {
 impl PkcePair {
     /// Generate a fresh cryptographic PKCE (`S256`) verifier and challenge using OS entropy.
     pub fn generate() -> Result<Self, McpError> {
-        let mut entropy = [0_u8; 32];
-        getrandom::fill(&mut entropy)
+        let mut entropy = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(entropy.as_mut_slice())
             .map_err(|err| McpError::OAuth(format!("OS CSPRNG failure generating PKCE: {err}")))?;
-        let verifier = URL_SAFE_NO_PAD.encode(entropy);
-        entropy.zeroize();
+        let verifier = URL_SAFE_NO_PAD.encode(entropy.as_slice());
         Self::from_verifier(verifier)
     }
 
     /// Construct a PKCE (`S256`) pair from an explicit RFC 7636 verifier string (`43..=128`
     /// unreserved ASCII characters `[A-Za-z0-9\-._~]`).
     pub fn from_verifier(raw_verifier: impl Into<String>) -> Result<Self, McpError> {
-        let mut verifier_str = raw_verifier.into();
+        let mut verifier_str = Zeroizing::new(raw_verifier.into());
         if !(43..=128).contains(&verifier_str.len()) {
-            verifier_str.zeroize();
             return Err(McpError::OAuth(
                 "PKCE code_verifier must be between 43 and 128 characters".to_owned(),
             ));
@@ -89,14 +86,13 @@ impl PkcePair {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
         {
-            verifier_str.zeroize();
             return Err(McpError::OAuth(
                 "PKCE code_verifier contains invalid characters (RFC 7636 §4.1)".to_owned(),
             ));
         }
         let digest = Sha256::digest(verifier_str.as_bytes());
         let challenge = URL_SAFE_NO_PAD.encode(digest);
-        let verifier = RedactedSecret::new(verifier_str)?;
+        let verifier = RedactedSecret::new(std::mem::take(&mut *verifier_str))?;
         Ok(Self {
             verifier,
             challenge,
@@ -121,12 +117,10 @@ impl PkcePair {
 
 /// Generate a cryptographically random URL-safe OAuth CSRF `state` token (256 bits).
 pub fn generate_oauth_state() -> Result<String, McpError> {
-    let mut entropy = [0_u8; 32];
-    getrandom::fill(&mut entropy)
+    let mut entropy = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(entropy.as_mut_slice())
         .map_err(|err| McpError::OAuth(format!("OS CSPRNG failure generating state: {err}")))?;
-    let state = URL_SAFE_NO_PAD.encode(entropy);
-    entropy.zeroize();
-    Ok(state)
+    Ok(URL_SAFE_NO_PAD.encode(entropy.as_slice()))
 }
 
 /// Configuration for a single [`McpOAuthLoginFlow`] PKCE (`S256`) session.
@@ -209,25 +203,24 @@ impl fmt::Debug for OAuthCallbackCode {
 pub fn parse_oauth_callback_url(raw_callback_url: &str) -> Result<OAuthCallbackCode, McpError> {
     let parsed = Url::parse(raw_callback_url)
         .map_err(|err| McpError::OAuth(format!("invalid OAuth callback URL: {err}")))?;
-    let mut code: Option<String> = None;
+    let mut code: Option<Zeroizing<String>> = None;
     let mut state: Option<String> = None;
     let mut error: Option<String> = None;
     let mut error_description: Option<String> = None;
 
     for (key, val) in parsed.query_pairs() {
         match key.as_ref() {
-            "code" => code = Some(val.into_owned()),
+            "code" => code = Some(Zeroizing::new(val.into_owned())),
             "state" => state = Some(val.into_owned()),
             "error" => error = Some(val.into_owned()),
             "error_description" => error_description = Some(val.into_owned()),
             _ => {}
         }
     }
+    // Scrub the parsed URL buffer holding the raw `?code=...` query string immediately.
+    drop(Zeroizing::new(String::from(parsed)));
 
     if let Some(err_code) = error {
-        if let Some(ref mut raw_code) = code {
-            raw_code.zeroize();
-        }
         let desc = error_description
             .as_deref()
             .map(sanitize_short_diagnostic)
@@ -240,19 +233,16 @@ pub fn parse_oauth_callback_url(raw_callback_url: &str) -> Result<OAuthCallbackC
     }
 
     let Some(raw_state) = state.filter(|val| !val.is_empty()) else {
-        if let Some(ref mut raw_code) = code {
-            raw_code.zeroize();
-        }
         return Err(McpError::OAuth(
             "OAuth callback missing CSRF `state`".to_owned(),
         ));
     };
-    let raw_code = code
+    let mut raw_code = code
         .filter(|val| !val.is_empty())
         .ok_or_else(|| McpError::OAuth("OAuth callback missing authorization `code`".to_owned()))?;
 
     Ok(OAuthCallbackCode {
-        code: RedactedSecret::new(raw_code)?,
+        code: RedactedSecret::new(std::mem::take(&mut *raw_code))?,
         state: raw_state,
     })
 }
@@ -516,16 +506,12 @@ impl McpOAuthLoginFlow {
             return Err(McpError::OAuth(reason));
         }
 
-        let token_url =
-            match validate_oauth_url(&self.config.token_endpoint, &self.config.url_policy) {
-                Ok(url) => url,
-                Err(err) => {
-                    self.state = OAuthLoginState::Failed {
-                        reason: err.to_string(),
-                    };
-                    return Err(err);
-                }
+        if let Err(err) = validate_oauth_url(&self.config.token_endpoint, &self.config.url_policy) {
+            self.state = OAuthLoginState::Failed {
+                reason: err.to_string(),
             };
+            return Err(err);
+        }
 
         let (client_secret, existing_secret_handle, commit_dcr_secret) = match pending.client_secret
         {
@@ -553,44 +539,25 @@ impl McpOAuthLoginFlow {
             PendingClientSecret::PendingDcr(secret) => (Some(secret), None, true),
         };
 
-        // Pre-size the form buffer to avoid reallocations that could leave secret copies on the heap.
-        let form_cap = estimate_encoded_form_capacity(&[
-            ("grant_type", "authorization_code"),
-            ("code", callback.code.expose()),
-            ("redirect_uri", &self.config.redirect_uri),
-            ("code_verifier", pending.pkce.verifier().expose()),
-            (
-                "client_id",
-                pending.client_id.as_deref().unwrap_or_default(),
-            ),
-            (
-                "client_secret",
-                client_secret.as_ref().map_or("", RedactedSecret::expose),
-            ),
-            (
-                "resource",
-                pending.effective_resource.as_deref().unwrap_or_default(),
-            ),
-        ]);
-        let mut form = form_urlencoded::Serializer::new(String::with_capacity(form_cap));
-        form.append_pair("grant_type", "authorization_code");
-        form.append_pair("code", callback.code.expose());
-        form.append_pair("redirect_uri", &self.config.redirect_uri);
-        form.append_pair("code_verifier", pending.pkce.verifier().expose());
+        let mut pairs = Vec::with_capacity(7);
+        pairs.push(("grant_type", "authorization_code"));
+        pairs.push(("code", callback.code.expose()));
+        pairs.push(("redirect_uri", self.config.redirect_uri.as_str()));
+        pairs.push(("code_verifier", pending.pkce.verifier().expose()));
         if let Some(ref cid) = pending.client_id {
-            form.append_pair("client_id", cid);
+            pairs.push(("client_id", cid.as_str()));
         }
         if let Some(ref secret) = client_secret {
-            form.append_pair("client_secret", secret.expose());
+            pairs.push(("client_secret", secret.expose()));
         }
         if let Some(ref resource) = pending.effective_resource {
-            form.append_pair("resource", resource);
+            pairs.push(("resource", resource.as_str()));
         }
-        let body = ZeroizeBytes(form.finish().into_bytes());
+        let body = SecretFormBody::encode_form(&pairs);
 
         let token_resp = match post_token_request(
             broker,
-            &token_url,
+            &self.config.token_endpoint,
             body,
             epochs,
             &self.config.url_policy,

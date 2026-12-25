@@ -7,7 +7,7 @@ use oms_contracts::HttpBrokerRequest;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{
     credentials::RedactedSecret,
@@ -95,10 +95,6 @@ impl fmt::Debug for DynamicClientRegistrationResponse {
 
 /// Execute RFC 7591 Dynamic Client Registration strictly through `broker` with SSRF and redirect
 /// enforcement (`CS-34`, `B5`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "timeout milliseconds are strictly bounded far below u64::MAX"
-)]
 pub async fn register_dynamic_client(
     broker: &dyn HttpCredentialBroker,
     registration_endpoint: &str,
@@ -122,6 +118,7 @@ pub async fn register_dynamic_client(
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     headers.insert("accept".to_owned(), "application/json".to_owned());
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
 
     let broker_req = HttpBrokerRequest {
         method: "POST".to_owned(),
@@ -133,7 +130,7 @@ pub async fn register_dynamic_client(
         credential_prefix: None,
         credential_scope: None,
         redirect_policy: policy.redirect_policy.clone(),
-        timeout_ms: timeout.as_millis() as u64,
+        timeout_ms,
         lease_epoch: epochs.lease_epoch,
         policy_epoch: epochs.policy_epoch,
         capability_epoch: epochs.capability_epoch,
@@ -143,23 +140,18 @@ pub async fn register_dynamic_client(
         .execute_http(broker_req)
         .await
         .map_err(|err| McpError::OAuth(format!("RFC 7591 registration request failed: {err}")))?;
-    let redirect_check = verify_response_redirect_safety(&parsed_url, &resp, policy);
-    if let Err(err) = redirect_check {
-        resp.body.zeroize();
-        return Err(err);
-    }
+    let resp_body = Zeroizing::new(std::mem::take(&mut resp.body));
 
-    if resp.body.len() > MAX_OAUTH_METADATA_BYTES {
-        let actual_bytes = resp.body.len();
-        resp.body.zeroize();
+    verify_response_redirect_safety(&parsed_url, &resp, policy)?;
+
+    if resp_body.len() > MAX_OAUTH_METADATA_BYTES {
         return Err(McpError::PayloadTooLarge {
             max_bytes: MAX_OAUTH_METADATA_BYTES,
-            actual_bytes,
+            actual_bytes: resp_body.len(),
         });
     }
     if !(200..300).contains(&resp.status) {
-        let error_code = extract_safe_oauth_error_code(&resp.body);
-        resp.body.zeroize();
+        let error_code = extract_safe_oauth_error_code(resp_body.as_slice());
         return Err(McpError::OAuth(format!(
             "RFC 7591 dynamic client registration rejected with HTTP {}{}",
             resp.status,
@@ -167,10 +159,16 @@ pub async fn register_dynamic_client(
         )));
     }
 
-    let parse_result: Result<RawDcrResponse, _> = serde_json::from_slice(&resp.body);
-    resp.body.zeroize();
-    let mut payload = parse_result
-        .map_err(|err| McpError::OAuth(format!("invalid JSON from RFC 7591 DCR: {err}")))?;
+    // Omit raw `serde_json::Error` text so type-mismatch errors cannot echo secret fields.
+    let mut payload: RawDcrResponse =
+        serde_json::from_slice(resp_body.as_slice()).map_err(|err| {
+            McpError::OAuth(format!(
+                "invalid JSON from RFC 7591 DCR (line {}, column {})",
+                err.line(),
+                err.column()
+            ))
+        })?;
+    drop(resp_body);
     let client_id = payload
         .client_id
         .as_deref()
@@ -223,6 +221,8 @@ impl Drop for RawDcrResponse {
         }
     }
 }
+
+impl ZeroizeOnDrop for RawDcrResponse {}
 
 /// Build an RFC 7591 client-metadata JSON preview for debugging (without secrets).
 pub fn dynamic_client_registration_preview(req: &DynamicClientRegistrationRequest) -> Value {

@@ -1336,3 +1336,385 @@ async fn item_and_message_count_limits_report_too_many_items_not_bytes() {
     assert!(prompt_err.to_string().contains("items"));
     assert!(!prompt_err.to_string().contains("bytes"));
 }
+
+struct SubscriptionRaceMockClient {
+    principal: Arc<McpServerPrincipal>,
+    info: McpServerInfo,
+    caps: McpServerCapabilities,
+    notifications: broadcast::Sender<McpServerNotification>,
+    subscribe_calls: AtomicUsize,
+    unsubscribe_calls: AtomicUsize,
+    first_subscribe_entered: Option<Arc<Notify>>,
+    first_subscribe_release: Option<Arc<Notify>>,
+    first_subscribe_result: Mutex<Option<Result<(), McpError>>>,
+    first_unsubscribe_entered: Option<Arc<Notify>>,
+    first_unsubscribe_release: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl McpTransportClient for SubscriptionRaceMockClient {
+    fn principal(&self) -> &Arc<McpServerPrincipal> {
+        &self.principal
+    }
+
+    fn server_info(&self) -> &McpServerInfo {
+        &self.info
+    }
+
+    fn server_capabilities(&self) -> McpServerCapabilities {
+        self.caps.clone()
+    }
+
+    async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn call_tool(&self, _name: &str, _arguments: Value) -> Result<McpCallResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplateInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn read_resource(&self, _uri: &str) -> Result<McpResourceReadResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    async fn subscribe_resource(&self, _uri: &str) -> Result<(), McpError> {
+        let seq = self.subscribe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if seq == 1 {
+            if let (Some(entered), Some(release)) = (
+                self.first_subscribe_entered.as_ref(),
+                self.first_subscribe_release.as_ref(),
+            ) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if let Some(outcome) = self.first_subscribe_result.lock().unwrap().take() {
+                return outcome;
+            }
+        }
+        Ok(())
+    }
+
+    async fn unsubscribe_resource(&self, _uri: &str) -> Result<(), McpError> {
+        let seq = self.unsubscribe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if seq == 1 {
+            if let (Some(entered), Some(release)) = (
+                self.first_unsubscribe_entered.as_ref(),
+                self.first_unsubscribe_release.as_ref(),
+            ) {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_prompt(
+        &self,
+        _name: &str,
+        _arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {
+        Some(self.notifications.subscribe())
+    }
+}
+
+struct FirstSubscribeHook {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    result: Result<(), McpError>,
+}
+
+struct FirstUnsubscribeHook {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+struct SubscriptionMockHooks {
+    first_subscribe: Option<FirstSubscribeHook>,
+    first_unsubscribe: Option<FirstUnsubscribeHook>,
+}
+
+fn make_subscribable_mock_client(
+    server_id: &str,
+    session_id: SessionId,
+    domain: &str,
+    hooks: SubscriptionMockHooks,
+) -> (
+    Arc<SubscriptionRaceMockClient>,
+    broadcast::Sender<McpServerNotification>,
+) {
+    let (tx, _) = broadcast::channel(16);
+    let (first_subscribe_entered, first_subscribe_release, first_subscribe_result) =
+        match hooks.first_subscribe {
+            Some(hook) => (Some(hook.entered), Some(hook.release), Some(hook.result)),
+            None => (None, None, None),
+        };
+    let (first_unsubscribe_entered, first_unsubscribe_release) = match hooks.first_unsubscribe {
+        Some(hook) => (Some(hook.entered), Some(hook.release)),
+        None => (None, None),
+    };
+    let client = Arc::new(SubscriptionRaceMockClient {
+        principal: make_http_principal(server_id, session_id, domain),
+        info: McpServerInfo {
+            name: format!("{server_id}-mock"),
+            version: "1.0.0".to_owned(),
+            protocol_version: "2025-03-26".to_owned(),
+        },
+        caps: McpServerCapabilities {
+            tools: None,
+            resources: Some(McpResourcesCapability {
+                subscribe: true,
+                list_changed: true,
+            }),
+            prompts: None,
+        },
+        notifications: tx.clone(),
+        subscribe_calls: AtomicUsize::new(0),
+        unsubscribe_calls: AtomicUsize::new(0),
+        first_subscribe_entered,
+        first_subscribe_release,
+        first_subscribe_result: Mutex::new(first_subscribe_result),
+        first_unsubscribe_entered,
+        first_unsubscribe_release,
+    });
+    (client, tx)
+}
+
+#[tokio::test]
+async fn concurrent_failed_subscribe_resource_preserves_live_subscription() {
+    let session_id = SessionId::new(212);
+    let first_entered = Arc::new(Notify::new());
+    let first_release = Arc::new(Notify::new());
+    let (client, notif_tx) = make_subscribable_mock_client(
+        "sub-race",
+        session_id,
+        "domain-sub-race",
+        SubscriptionMockHooks {
+            first_subscribe: Some(FirstSubscribeHook {
+                entered: Arc::clone(&first_entered),
+                release: Arc::clone(&first_release),
+                result: Err(McpError::Protocol(
+                    "transient subscribe RPC failure".to_owned(),
+                )),
+            }),
+            first_unsubscribe: None,
+        },
+    );
+
+    let manager = Arc::new(McpManager::new(session_id));
+    manager.register_server(client).await.unwrap();
+    let mut events = manager.subscribe_events();
+
+    // Task 1 registers in-flight state and stalls in RPC before eventually failing.
+    let task_one = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.subscribe_resource("sub-race", "file:///alpha").await })
+    };
+    first_entered.notified().await;
+
+    // Concurrent Task 2 succeeds for the same URI while Task 1 is still stalled.
+    manager
+        .subscribe_resource("sub-race", "file:///alpha")
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.subscribed_resources("sub-race").await,
+        vec!["file:///alpha"]
+    );
+
+    // Release Task 1 to fail: it must NOT drop Task 2's confirmed subscription.
+    first_release.notify_one();
+    let err = task_one.await.unwrap().unwrap_err();
+    assert!(matches!(err, McpError::Protocol(_)));
+    assert_eq!(
+        manager.subscribed_resources("sub-race").await,
+        vec!["file:///alpha"],
+        "failing concurrent subscribe_resource must not roll back a confirmed peer subscription"
+    );
+
+    // Subsequent ResourceUpdated notification must still report `subscribed == true`.
+    drop(notif_tx.send(McpServerNotification::ResourceUpdated {
+        uri: "file:///alpha".to_owned(),
+    }));
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("timed out waiting for ResourceUpdated event")
+        .unwrap();
+    assert_eq!(
+        event,
+        McpManagerEvent::ResourceUpdated {
+            server_id: "sub-race".to_owned(),
+            uri: "file:///alpha".to_owned(),
+            subscribed: true,
+        }
+    );
+}
+
+#[tokio::test]
+async fn pre_reconnect_subscribe_and_concurrent_unsubscribe_preserve_active_subscriptions() {
+    let session_id = SessionId::new(213);
+    let manager = Arc::new(McpManager::new(session_id));
+
+    // Case A: Pre-reconnect failing subscribe on old client must not remove post-reconnect
+    // subscription on new client.
+    let old_err_entered = Arc::new(Notify::new());
+    let old_err_release = Arc::new(Notify::new());
+    let (old_client, _) = make_subscribable_mock_client(
+        "recon-srv",
+        session_id,
+        "domain-recon",
+        SubscriptionMockHooks {
+            first_subscribe: Some(FirstSubscribeHook {
+                entered: Arc::clone(&old_err_entered),
+                release: Arc::clone(&old_err_release),
+                result: Err(McpError::TransportClosed(
+                    "old transport dropped".to_owned(),
+                )),
+            }),
+            first_unsubscribe: None,
+        },
+    );
+    let (new_client, _) = make_subscribable_mock_client(
+        "recon-srv",
+        session_id,
+        "domain-recon",
+        SubscriptionMockHooks {
+            first_subscribe: None,
+            first_unsubscribe: None,
+        },
+    );
+
+    manager.register_server(old_client).await.unwrap();
+    let stale_task = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.subscribe_resource("recon-srv", "file:///doc").await })
+    };
+    old_err_entered.notified().await;
+
+    // Replace server with reconnected client and establish a fresh subscription.
+    manager.register_server(new_client).await.unwrap();
+    manager
+        .subscribe_resource("recon-srv", "file:///doc")
+        .await
+        .unwrap();
+
+    // Old client's delayed failure must leave the reconnected client's subscription intact.
+    old_err_release.notify_one();
+    assert!(stale_task.await.unwrap().is_err());
+    assert_eq!(
+        manager.subscribed_resources("recon-srv").await,
+        vec!["file:///doc"],
+        "pre-reconnect subscribe error must not remove a post-reconnect subscription"
+    );
+
+    // Case B: Concurrent unsubscribe must not be resurrected by a stalled subscribe completing
+    // late, and a newer subscribe completing after an in-flight unsubscribe started must survive.
+    let sub_entered = Arc::new(Notify::new());
+    let sub_release = Arc::new(Notify::new());
+    let unsub_entered = Arc::new(Notify::new());
+    let unsub_release = Arc::new(Notify::new());
+    let (race_client, _) = make_subscribable_mock_client(
+        "unsub-srv",
+        session_id,
+        "domain-unsub",
+        SubscriptionMockHooks {
+            first_subscribe: Some(FirstSubscribeHook {
+                entered: Arc::clone(&sub_entered),
+                release: Arc::clone(&sub_release),
+                result: Ok(()),
+            }),
+            first_unsubscribe: Some(FirstUnsubscribeHook {
+                entered: Arc::clone(&unsub_entered),
+                release: Arc::clone(&unsub_release),
+            }),
+        },
+    );
+    manager.register_server(race_client).await.unwrap();
+
+    // Start subscribe (paused) -> complete unsubscribe while subscribe is still in flight.
+    let stalled_sub = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.subscribe_resource("unsub-srv", "file:///temp").await })
+    };
+    sub_entered.notified().await;
+
+    let unsub_task = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.unsubscribe_resource("unsub-srv", "file:///temp").await })
+    };
+    unsub_entered.notified().await;
+    unsub_release.notify_one();
+    unsub_task.await.unwrap().unwrap();
+    assert_eq!(
+        manager.subscribed_resources("unsub-srv").await,
+        Vec::<String>::new()
+    );
+
+    // Now release the stale subscribe: it must NOT resurrect the unsubscribed URI.
+    sub_release.notify_one();
+    stalled_sub.await.unwrap().unwrap();
+    assert_eq!(
+        manager.subscribed_resources("unsub-srv").await,
+        Vec::<String>::new(),
+        "stalled pre-unsubscribe subscribe_resource must not resurrect an unsubscribed URI"
+    );
+
+    // Reverse race: confirmed subscription -> slow unsubscribe starts -> fresh subscribe succeeds
+    // -> slow unsubscribe finishes and must NOT clobber the newer confirmed subscription.
+    let rev_unsub_entered = Arc::new(Notify::new());
+    let rev_unsub_release = Arc::new(Notify::new());
+    let (rev_client, _) = make_subscribable_mock_client(
+        "rev-unsub-srv",
+        session_id,
+        "domain-rev-unsub",
+        SubscriptionMockHooks {
+            first_subscribe: None,
+            first_unsubscribe: Some(FirstUnsubscribeHook {
+                entered: Arc::clone(&rev_unsub_entered),
+                release: Arc::clone(&rev_unsub_release),
+            }),
+        },
+    );
+    manager.register_server(rev_client).await.unwrap();
+    manager
+        .subscribe_resource("rev-unsub-srv", "file:///keep")
+        .await
+        .unwrap();
+
+    let slow_unsub = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move {
+            mgr.unsubscribe_resource("rev-unsub-srv", "file:///keep")
+                .await
+        })
+    };
+    rev_unsub_entered.notified().await;
+
+    manager
+        .subscribe_resource("rev-unsub-srv", "file:///keep")
+        .await
+        .unwrap();
+
+    rev_unsub_release.notify_one();
+    slow_unsub.await.unwrap().unwrap();
+    assert_eq!(
+        manager.subscribed_resources("rev-unsub-srv").await,
+        vec!["file:///keep"],
+        "stale unsubscribe_resource must not drop a newer confirmed subscription"
+    );
+}

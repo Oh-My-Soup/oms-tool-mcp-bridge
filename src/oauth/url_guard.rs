@@ -360,15 +360,19 @@ fn is_forbidden_ssrf_ipv6(addr: Ipv6Addr) -> bool {
     {
         return is_forbidden_ssrf_ipv4(ipv4_from_segments(segs[6], segs[7]));
     }
-    // NAT64 well-known (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`)
+    // RFC 8215 local-use NAT64 (`64:ff9b:1::/48`): IANA non-globally-reachable space;
+    // unconditionally refuse regardless of embedded IPv4 bytes or RFC 6052 prefix length.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
+    // RFC 6052 NAT64 well-known prefix (`64:ff9b::/96`) embeds IPv4 in segments 6..=7.
     let nat64_well_known = segs[0] == 0x0064
         && segs[1] == 0xff9b
         && segs[2] == 0
         && segs[3] == 0
         && segs[4] == 0
         && segs[5] == 0;
-    let nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
-    if nat64_well_known || nat64_local {
+    if nat64_well_known {
         return is_forbidden_ssrf_ipv4(ipv4_from_segments(segs[6], segs[7]));
     }
     // 6to4 (`2002::/16`) embeds IPv4 in segments 1..=2
@@ -471,5 +475,42 @@ mod tests {
         assert!(normalize_issuer_url("https://@auth.example.com/tenant").is_none());
         assert!(normalize_issuer_url("https://auth.example.com/tenant?x=1").is_none());
         assert!(normalize_issuer_url("https://auth.example.com/tenant#frag").is_none());
+    }
+
+    #[test]
+    fn local_use_nat64_prefix_is_unconditionally_refused_by_ssrf_policy() {
+        let strict = OAuthUrlPolicy::strict();
+        let loopback = OAuthUrlPolicy::for_loopback_tests();
+
+        let forbidden_local_nat64 = [
+            "https://[64:ff9b:1:a9fe:a9:fe00:808:808]/latest/meta-data",
+            "https://[64:ff9b:1::8.8.8.8]/oauth/token",
+            "https://[64:ff9b:1::1.1.1.1]/oauth/token",
+            "https://[64:ff9b:1::1]/oauth/token",
+            "https://[64:ff9b:1:ffff:ffff:ffff:ffff:ffff]/oauth/token",
+            "http://[64:ff9b:1::127.0.0.1]/oauth/token",
+        ];
+
+        for raw in forbidden_local_nat64 {
+            assert!(
+                matches!(validate_oauth_url(raw, &strict), Err(McpError::OAuth(_))),
+                "strict policy must reject local-use NAT64 address `{raw}`"
+            );
+            assert!(
+                matches!(validate_oauth_url(raw, &loopback), Err(McpError::OAuth(_))),
+                "loopback test policy must reject local-use NAT64 address `{raw}`"
+            );
+        }
+
+        // Well-known NAT64 (`64:ff9b::/96`) still rejects private/IMDS IPv4 while allowing public IPv4.
+        assert!(matches!(
+            validate_oauth_url(
+                "https://[64:ff9b::169.254.169.254]/latest/meta-data",
+                &strict
+            ),
+            Err(McpError::OAuth(_))
+        ));
+        assert!(validate_oauth_url("https://[64:ff9b::1.1.1.1]/oauth/token", &strict).is_ok());
+        assert!(validate_oauth_url("https://[2606:4700:4700::1111]/oauth/token", &strict).is_ok());
     }
 }

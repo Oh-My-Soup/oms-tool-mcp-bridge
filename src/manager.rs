@@ -5,7 +5,7 @@
 //! dispatch (`RFC-0001 §7.7`).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Weak},
 };
 
@@ -77,6 +77,19 @@ pub struct McpResolvedResource {
     pub result: McpResourceReadResult,
 }
 
+struct SubscriptionEntry {
+    confirmed: bool,
+    generation: u64,
+    confirmed_seq: u64,
+    in_flight: Weak<()>,
+}
+
+impl SubscriptionEntry {
+    fn is_active(&self) -> bool {
+        self.confirmed || self.in_flight.strong_count() > 0
+    }
+}
+
 struct ManagedServer {
     client: Arc<dyn McpTransportClient>,
     resources: Option<Vec<McpResourceInfo>>,
@@ -86,7 +99,8 @@ struct ManagedServer {
     prompts: Option<Vec<McpPromptInfo>>,
     prompts_cached_revision: Option<u64>,
     prompts_invalidation_epoch: u64,
-    subscribed_uris: BTreeSet<String>,
+    subscriptions: BTreeMap<String, SubscriptionEntry>,
+    next_subscription_seq: u64,
     listener_task: Option<JoinHandle<()>>,
 }
 
@@ -207,7 +221,8 @@ impl McpManager {
                 prompts: None,
                 prompts_cached_revision: None,
                 prompts_invalidation_epoch: 0,
-                subscribed_uris: BTreeSet::new(),
+                subscriptions: BTreeMap::new(),
+                next_subscription_seq: 0,
                 listener_task,
             },
         ) {
@@ -228,12 +243,14 @@ impl McpManager {
         };
         entry.abort_listener();
         if !entry.client.principal().is_revoked() {
-            for uri in &entry.subscribed_uris {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort unsubscribe while tearing down a server entry"
-                )]
-                let _ = entry.client.unsubscribe_resource(uri).await;
+            for (uri, sub) in &entry.subscriptions {
+                if sub.is_active() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort unsubscribe while tearing down a server entry"
+                    )]
+                    let _ = entry.client.unsubscribe_resource(uri).await;
+                }
             }
         }
         Ok(true)
@@ -365,56 +382,129 @@ impl McpManager {
     /// [`MAX_SUBSCRIBED_RESOURCES_PER_SERVER`] would be exceeded.
     pub async fn subscribe_resource(&self, server_id: &str, uri: &str) -> Result<(), McpError> {
         let normalized = normalize_resource_uri(uri)?;
-        let client = self.active_client(server_id).await?;
-        if !client
-            .server_capabilities()
-            .supports_resource_subscriptions()
-        {
-            return Err(McpError::Protocol(format!(
-                "MCP server `{server_id}` does not support resource subscriptions"
-            )));
-        }
 
-        let inserted_fresh = {
+        let (client, attempt_gen, in_flight_token) = {
             let mut guard = self.state.lock().await;
-            let Some(entry) = guard.servers.get_mut(server_id) else {
-                return Err(McpError::ResourceNotFound(format!(
-                    "MCP server `{server_id}` is not registered"
+            let entry = guard.servers.get_mut(server_id).ok_or_else(|| {
+                McpError::ResourceNotFound(format!("MCP server `{server_id}` is not registered"))
+            })?;
+            entry.client.principal().check_active()?;
+            if !entry
+                .client
+                .server_capabilities()
+                .supports_resource_subscriptions()
+            {
+                return Err(McpError::Protocol(format!(
+                    "MCP server `{server_id}` does not support resource subscriptions"
                 )));
-            };
-            if !entry.subscribed_uris.contains(&normalized)
-                && entry.subscribed_uris.len() >= MAX_SUBSCRIBED_RESOURCES_PER_SERVER
+            }
+
+            // Prune entries whose in-flight subscribe futures were cancelled before confirmation.
+            entry.subscriptions.retain(|_, sub| sub.is_active());
+
+            if !entry.subscriptions.contains_key(&normalized)
+                && entry.subscriptions.len() >= MAX_SUBSCRIBED_RESOURCES_PER_SERVER
             {
                 return Err(McpError::InvalidDescriptor(format!(
                     "MCP server `{server_id}` subscription count exceeds max {MAX_SUBSCRIBED_RESOURCES_PER_SERVER}"
                 )));
             }
-            // Register before RPC dispatch so notifications arriving concurrently with the
-            // subscribe acknowledgement are already observed as subscribed; roll back on error.
-            entry.subscribed_uris.insert(normalized.clone())
+
+            // Track in-flight state before RPC dispatch so notifications arriving concurrently
+            // with the subscribe acknowledgement are already observed as subscribed. Roll back on
+            // error only when this exact client + generation remains unconfirmed and has no other
+            // in-flight attempt.
+            let (attempt_gen, in_flight_token) =
+                if let Some(sub) = entry.subscriptions.get_mut(&normalized) {
+                    let token = sub.in_flight.upgrade().unwrap_or_else(|| {
+                        let fresh = Arc::new(());
+                        sub.in_flight = Arc::downgrade(&fresh);
+                        fresh
+                    });
+                    (sub.generation, token)
+                } else {
+                    entry.next_subscription_seq = entry.next_subscription_seq.saturating_add(1);
+                    let generation = entry.next_subscription_seq;
+                    let token = Arc::new(());
+                    entry.subscriptions.insert(
+                        normalized.clone(),
+                        SubscriptionEntry {
+                            confirmed: false,
+                            generation,
+                            confirmed_seq: 0,
+                            in_flight: Arc::downgrade(&token),
+                        },
+                    );
+                    (generation, token)
+                };
+
+            (Arc::clone(&entry.client), attempt_gen, in_flight_token)
         };
 
-        if let Err(err) = client.subscribe_resource(&normalized).await {
-            if inserted_fresh {
+        match client.subscribe_resource(&normalized).await {
+            Ok(()) => {
                 let mut guard = self.state.lock().await;
                 if let Some(entry) = guard.servers.get_mut(server_id) {
-                    entry.subscribed_uris.remove(&normalized);
+                    if Arc::ptr_eq(&entry.client, &client) {
+                        if let Some(sub) = entry.subscriptions.get_mut(&normalized) {
+                            if sub.generation == attempt_gen {
+                                entry.next_subscription_seq =
+                                    entry.next_subscription_seq.saturating_add(1);
+                                sub.confirmed = true;
+                                sub.confirmed_seq = entry.next_subscription_seq;
+                            }
+                        }
+                    }
                 }
+                drop(in_flight_token);
+                Ok(())
             }
-            return Err(err);
+            Err(err) => {
+                let mut guard = self.state.lock().await;
+                drop(in_flight_token);
+                if let Some(entry) = guard.servers.get_mut(server_id) {
+                    if Arc::ptr_eq(&entry.client, &client) {
+                        let should_remove =
+                            entry.subscriptions.get(&normalized).is_some_and(|sub| {
+                                sub.generation == attempt_gen
+                                    && !sub.confirmed
+                                    && sub.in_flight.strong_count() == 0
+                            });
+                        if should_remove {
+                            entry.subscriptions.remove(&normalized);
+                        }
+                    }
+                }
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// Unsubscribe from update notifications for `uri` on `server_id`.
     pub async fn unsubscribe_resource(&self, server_id: &str, uri: &str) -> Result<(), McpError> {
         let normalized = normalize_resource_uri(uri)?;
-        let client = self.active_client(server_id).await?;
+        let (client, unsub_start_seq) = {
+            let guard = self.state.lock().await;
+            let entry = guard.servers.get(server_id).ok_or_else(|| {
+                McpError::ResourceNotFound(format!("MCP server `{server_id}` is not registered"))
+            })?;
+            entry.client.principal().check_active()?;
+            (Arc::clone(&entry.client), entry.next_subscription_seq)
+        };
+
         client.unsubscribe_resource(&normalized).await?;
 
         let mut guard = self.state.lock().await;
         if let Some(entry) = guard.servers.get_mut(server_id) {
-            entry.subscribed_uris.remove(&normalized);
+            if Arc::ptr_eq(&entry.client, &client) {
+                let should_remove = entry
+                    .subscriptions
+                    .get(&normalized)
+                    .is_some_and(|sub| sub.confirmed_seq <= unsub_start_seq);
+                if should_remove {
+                    entry.subscriptions.remove(&normalized);
+                }
+            }
         }
         Ok(())
     }
@@ -422,10 +512,14 @@ impl McpManager {
     /// Return sorted URIs currently subscribed on `server_id`.
     pub async fn subscribed_resources(&self, server_id: &str) -> Vec<String> {
         let guard = self.state.lock().await;
-        guard
-            .servers
-            .get(server_id)
-            .map_or_default(|entry| entry.subscribed_uris.iter().cloned().collect())
+        guard.servers.get(server_id).map_or_default(|entry| {
+            entry
+                .subscriptions
+                .iter()
+                .filter(|(_, sub)| sub.is_active())
+                .map(|(uri, _)| uri.clone())
+                .collect()
+        })
     }
 
     /// Resolve an `mcp://<server>/<uri>` reference (or bare `mcp://` catalog listing) with safe
@@ -799,7 +893,10 @@ async fn run_notification_forwarder(
                     let guard = state.lock().await;
                     guard.servers.get(&server_id).is_some_and(|entry| {
                         Arc::ptr_eq(&entry.client, &live_client)
-                            && entry.subscribed_uris.contains(&uri)
+                            && entry
+                                .subscriptions
+                                .get(&uri)
+                                .is_some_and(SubscriptionEntry::is_active)
                     })
                 };
                 McpManagerEvent::ResourceUpdated {

@@ -3113,3 +3113,458 @@ async fn aborted_cross_as_step_up_dcr_preserves_original_as_client_secret_and_av
         "cancelled DCR login must leave zero orphaned secrets in secret_store"
     );
 }
+
+#[tokio::test]
+async fn empty_scope_insufficient_scope_does_not_coalesce_onto_concurrent_refresh() {
+    let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref = Arc::clone(&base_slot);
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_ref = Arc::clone(&refresh_calls);
+    let auth_code_calls = Arc::new(AtomicUsize::new(0));
+    let auth_code_ref = Arc::clone(&auth_code_calls);
+
+    let server = start_mock_http_server(move |req| {
+        let base = base_ref.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => HttpReply::json(
+                200,
+                &json!({
+                    "resource": format!("{base}/mcp"),
+                    "authorization_servers": [format!("{base}/auth")],
+                    "scopes_supported": ["read", "write"]
+                }),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server/auth") => HttpReply::json(
+                200,
+                &json!({
+                    "issuer": format!("{base}/auth"),
+                    "authorization_endpoint": format!("{base}/auth/authorize"),
+                    "token_endpoint": format!("{base}/auth/token"),
+                    "code_challenge_methods_supported": ["S256"]
+                }),
+            ),
+            ("POST", "/auth/token") => {
+                let form = parse_form_body(&req.body);
+                match form.get("grant_type").map(String::as_str) {
+                    Some("refresh_token") => {
+                        refresh_ref.fetch_add(1, Ordering::SeqCst);
+                        HttpReply::json(
+                            200,
+                            &json!({
+                                "access_token": "refreshed-read-only-tok",
+                                "refresh_token": "rotated-refresh-tok",
+                                "expires_in": 3600,
+                                "scope": "read"
+                            }),
+                        )
+                    }
+                    Some("authorization_code") => {
+                        auth_code_ref.fetch_add(1, Ordering::SeqCst);
+                        HttpReply::json(
+                            200,
+                            &json!({
+                                "access_token": "stepped-up-read-write-tok",
+                                "refresh_token": "stepped-up-refresh-tok",
+                                "expires_in": 3600,
+                                "scope": "read write"
+                            }),
+                        )
+                    }
+                    _ => HttpReply::json(400, &json!({ "error": "unsupported_grant_type" })),
+                }
+            }
+            _ => HttpReply::json(404, &json!({})),
+        }
+    })
+    .await;
+    *base_slot.lock().unwrap() = server.base_url.clone();
+
+    let session_id = SessionId::new(85);
+    let auth_domain = AuthorizationDomain::new("domain-empty-scope-step-up").unwrap();
+    let store = Arc::new(InMemoryOAuthSecretStore::new());
+    let access_handle = oauth_access_token_handle(session_id, &auth_domain, "scope-srv").unwrap();
+    let refresh_handle = oauth_refresh_token_handle(session_id, &auth_domain, "scope-srv").unwrap();
+    store
+        .put_secret(
+            &access_handle,
+            RedactedSecret::new("initial-read-only-tok").unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .put_secret(
+            &refresh_handle,
+            RedactedSecret::new("initial-refresh-tok").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let broker = Arc::new(LocalTcpBroker::new(Arc::clone(&store)));
+    let consent = Arc::new(DelayedCountingConsent {
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut cfg = McpOAuthCoordinatorConfig::new(
+        "scope-srv",
+        session_id,
+        auth_domain,
+        format!("{}/mcp", server.base_url),
+        "http://127.0.0.1:4585/callback",
+    );
+    cfg.url_policy = OAuthUrlPolicy::for_loopback_tests();
+    cfg.configured_scopes = vec!["read".to_owned(), "write".to_owned()];
+
+    let coordinator = Arc::new(
+        McpOAuthReauthCoordinator::new(cfg, broker, store.clone(), HttpBrokerEpochs::default())
+            .unwrap(),
+    );
+    coordinator
+        .set_handle(oms_tool_mcp_bridge::OAuthTokenHandle {
+            access_token_handle: access_handle,
+            refresh_token_handle: Some(refresh_handle),
+            client_secret_handle: None,
+            client_id: Some("cid".to_owned()),
+            issuer: Some(format!("{}/auth", server.base_url)),
+            token_endpoint: format!("{}/auth/token", server.base_url),
+            authorization_endpoint: format!("{}/auth/authorize", server.base_url),
+            resource: None,
+            resource_is_fallback: false,
+            granted_scopes: vec!["read".to_owned()],
+            expires_at_unix_ms: 100,
+            expires_inferred: false,
+        })
+        .await;
+
+    // Task B enters `execute_with_step_up` at generation 1 (`["read"]`), waits until Task A
+    // completes a `401` refresh bumping generation to 2 (still `["read"]`), then returns a
+    // `403` RFC 6750 `insufficient_scope` challenge omitting `scope=`.
+    let b_observed_gen1 = Arc::new(tokio::sync::Notify::new());
+    let a_refreshed_gen2 = Arc::new(tokio::sync::Notify::new());
+
+    let task_b = {
+        let coord = Arc::clone(&coordinator);
+        let store_ref = Arc::clone(&store);
+        let consent_ref = Arc::clone(&consent);
+        let observed_notify = Arc::clone(&b_observed_gen1);
+        let refreshed_notify = Arc::clone(&a_refreshed_gen2);
+        tokio::spawn(async move {
+            let mut first = true;
+            coord
+                .execute_with_step_up(consent_ref.as_ref(), |handle| {
+                    let store_inner = Arc::clone(&store_ref);
+                    let obs = Arc::clone(&observed_notify);
+                    let ref_done = Arc::clone(&refreshed_notify);
+                    let is_first = first;
+                    first = false;
+                    async move {
+                        let secret = store_inner
+                            .get_secret(&handle.unwrap())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        if is_first {
+                            obs.notify_one();
+                            ref_done.notified().await;
+                        }
+                        if secret.expose() == "stepped-up-read-write-tok" {
+                            Ok(secret.expose().to_owned())
+                        } else {
+                            Err(McpError::AuthChallenge {
+                                status: 403,
+                                www_authenticate: vec![
+                                    r#"Bearer error="insufficient_scope""#.to_owned(),
+                                ],
+                                detail: "missing write scope".to_owned(),
+                            })
+                        }
+                    }
+                })
+                .await
+        })
+    };
+
+    // Wait until Task B has captured generation 1 before running Task A's `401` refresh.
+    b_observed_gen1.notified().await;
+    let refresh_outcome = coordinator
+        .handle_auth_challenge(
+            401,
+            &[r#"Bearer error="invalid_token""#.to_owned()],
+            &FailingConsent,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        refresh_outcome,
+        StepUpReauthOutcome::Refreshed { .. }
+    ));
+    assert_eq!(refresh_outcome.token_handle().granted_scopes, vec!["read"]);
+    a_refreshed_gen2.notify_one();
+
+    let result = task_b
+        .await
+        .unwrap()
+        .expect("403 insufficient_scope without scope= must step up via consent instead of reusing stale refreshed token");
+    assert_eq!(result, "stepped-up-read-write-tok");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        consent.calls.load(Ordering::SeqCst),
+        1,
+        "consent.authorize must be invoked for empty-scope insufficient_scope after refresh"
+    );
+    assert_eq!(auth_code_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        coordinator.current_handle().await.unwrap().granted_scopes,
+        vec!["read", "write"]
+    );
+}
+
+#[tokio::test]
+async fn empty_scope_insufficient_scope_handles_discovered_empty_scopes_and_coalesces_on_expansion()
+{
+    let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref = Arc::clone(&base_slot);
+    let advertise_prm_scopes = Arc::new(AtomicBool::new(false));
+    let prm_scopes_ref = Arc::clone(&advertise_prm_scopes);
+    let granted_after_login: Arc<Mutex<String>> = Arc::new(Mutex::new("read write".to_owned()));
+    let granted_ref = Arc::clone(&granted_after_login);
+
+    let server = start_mock_http_server(move |req| {
+        let base = base_ref.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => {
+                let scopes = if prm_scopes_ref.load(Ordering::SeqCst) {
+                    json!(["read", "write"])
+                } else {
+                    json!([])
+                };
+                HttpReply::json(
+                    200,
+                    &json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [format!("{base}/auth")],
+                        "scopes_supported": scopes
+                    }),
+                )
+            }
+            ("GET", "/.well-known/oauth-authorization-server/auth") => HttpReply::json(
+                200,
+                &json!({
+                    "issuer": format!("{base}/auth"),
+                    "authorization_endpoint": format!("{base}/auth/authorize"),
+                    "token_endpoint": format!("{base}/auth/token"),
+                    "code_challenge_methods_supported": ["S256"]
+                }),
+            ),
+            ("POST", "/auth/token") => {
+                let form = parse_form_body(&req.body);
+                match form.get("grant_type").map(String::as_str) {
+                    Some("refresh_token") => HttpReply::json(
+                        200,
+                        &json!({
+                            "access_token": "refreshed-read-only",
+                            "refresh_token": "rotated-refresh",
+                            "expires_in": 3600,
+                            "scope": "read"
+                        }),
+                    ),
+                    Some("authorization_code") => {
+                        let scope = granted_ref.lock().unwrap().clone();
+                        HttpReply::json(
+                            200,
+                            &json!({
+                                "access_token": "expanded-access-tok",
+                                "refresh_token": "expanded-refresh-tok",
+                                "expires_in": 3600,
+                                "scope": scope
+                            }),
+                        )
+                    }
+                    _ => HttpReply::json(400, &json!({ "error": "unsupported_grant_type" })),
+                }
+            }
+            _ => HttpReply::json(404, &json!({})),
+        }
+    })
+    .await;
+    *base_slot.lock().unwrap() = server.base_url.clone();
+
+    // Case A: Both `configured_scopes` and discovered PRM `scopes_supported` are empty.
+    // A concurrent `401` refresh that keeps `["read"]` must NOT satisfy `403 insufficient_scope`.
+    for advertise_prm in [false, true] {
+        advertise_prm_scopes.store(advertise_prm, Ordering::SeqCst);
+        let session_id = SessionId::new(if advertise_prm { 87 } else { 86 });
+        let auth_domain = AuthorizationDomain::new("domain-empty-scope-fallback").unwrap();
+        let store = Arc::new(InMemoryOAuthSecretStore::new());
+        let access_handle = oauth_access_token_handle(session_id, &auth_domain, "fb-srv").unwrap();
+        let refresh_handle =
+            oauth_refresh_token_handle(session_id, &auth_domain, "fb-srv").unwrap();
+        store
+            .put_secret(&access_handle, RedactedSecret::new("old-read-tok").unwrap())
+            .await
+            .unwrap();
+        store
+            .put_secret(&refresh_handle, RedactedSecret::new("old-refresh").unwrap())
+            .await
+            .unwrap();
+
+        let broker = Arc::new(LocalTcpBroker::new(Arc::clone(&store)));
+        let consent = Arc::new(DelayedCountingConsent {
+            calls: AtomicUsize::new(0),
+        });
+        let mut cfg = McpOAuthCoordinatorConfig::new(
+            "fb-srv",
+            session_id,
+            auth_domain,
+            format!("{}/mcp", server.base_url),
+            "http://127.0.0.1:4586/callback",
+        );
+        cfg.url_policy = OAuthUrlPolicy::for_loopback_tests();
+
+        let coordinator = Arc::new(
+            McpOAuthReauthCoordinator::new(cfg, broker, store.clone(), HttpBrokerEpochs::default())
+                .unwrap(),
+        );
+        coordinator
+            .set_handle(oms_tool_mcp_bridge::OAuthTokenHandle {
+                access_token_handle: access_handle,
+                refresh_token_handle: Some(refresh_handle),
+                client_secret_handle: None,
+                client_id: Some("cid".to_owned()),
+                issuer: Some(format!("{}/auth", server.base_url)),
+                token_endpoint: format!("{}/auth/token", server.base_url),
+                authorization_endpoint: format!("{}/auth/authorize", server.base_url),
+                resource: None,
+                resource_is_fallback: false,
+                granted_scopes: vec!["read".to_owned()],
+                expires_at_unix_ms: 100,
+                expires_inferred: false,
+            })
+            .await;
+
+        let b_started = Arc::new(tokio::sync::Notify::new());
+        let refresh_done = Arc::new(tokio::sync::Notify::new());
+        let task_b = {
+            let coord = Arc::clone(&coordinator);
+            let store_ref = Arc::clone(&store);
+            let consent_ref = Arc::clone(&consent);
+            let started = Arc::clone(&b_started);
+            let done = Arc::clone(&refresh_done);
+            tokio::spawn(async move {
+                let mut first = true;
+                coord
+                    .execute_with_step_up(consent_ref.as_ref(), |handle| {
+                        let store_inner = Arc::clone(&store_ref);
+                        let st = Arc::clone(&started);
+                        let dn = Arc::clone(&done);
+                        let is_first = first;
+                        first = false;
+                        async move {
+                            let tok = store_inner
+                                .get_secret(&handle.unwrap())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            if is_first {
+                                st.notify_one();
+                                dn.notified().await;
+                            }
+                            if tok.expose() == "expanded-access-tok" {
+                                Ok(tok.expose().to_owned())
+                            } else {
+                                Err(McpError::AuthChallenge {
+                                    status: 403,
+                                    www_authenticate: vec![
+                                        r#"Bearer error="insufficient_scope""#.to_owned(),
+                                    ],
+                                    detail: "insufficient scope".to_owned(),
+                                })
+                            }
+                        }
+                    })
+                    .await
+            })
+        };
+
+        b_started.notified().await;
+        let _ = coordinator
+            .handle_auth_challenge(
+                401,
+                &[r#"Bearer error="invalid_token""#.to_owned()],
+                &FailingConsent,
+            )
+            .await
+            .unwrap();
+        refresh_done.notify_one();
+
+        let final_tok = task_b.await.unwrap().unwrap();
+        assert_eq!(final_tok, "expanded-access-tok");
+        assert_eq!(
+            consent.calls.load(Ordering::SeqCst),
+            1,
+            "must invoke consent when refresh did not expand scopes (advertise_prm={advertise_prm})"
+        );
+    }
+
+    // Case B: Two concurrent `403 insufficient_scope` (no `scope=`) callers DO coalesce to a
+    // single interactive consent once the first caller expands scopes to cover `configured_scopes`.
+    advertise_prm_scopes.store(true, Ordering::SeqCst);
+    let session_id = SessionId::new(88);
+    let auth_domain = AuthorizationDomain::new("domain-empty-scope-coalesce").unwrap();
+    let store = Arc::new(InMemoryOAuthSecretStore::new());
+    let broker = Arc::new(LocalTcpBroker::new(Arc::clone(&store)));
+    let consent = Arc::new(DelayedCountingConsent {
+        calls: AtomicUsize::new(0),
+    });
+    let mut cfg = McpOAuthCoordinatorConfig::new(
+        "coalesce-empty-srv",
+        session_id,
+        auth_domain.clone(),
+        format!("{}/mcp", server.base_url),
+        "http://127.0.0.1:4588/callback",
+    );
+    cfg.url_policy = OAuthUrlPolicy::for_loopback_tests();
+    cfg.configured_scopes = vec!["read".to_owned(), "write".to_owned()];
+
+    let coordinator = Arc::new(
+        McpOAuthReauthCoordinator::new(cfg, broker, store, HttpBrokerEpochs::default()).unwrap(),
+    );
+    coordinator
+        .set_handle(oms_tool_mcp_bridge::OAuthTokenHandle {
+            access_token_handle: oauth_access_token_handle(
+                session_id,
+                &auth_domain,
+                "coalesce-empty-srv",
+            )
+            .unwrap(),
+            refresh_token_handle: None,
+            client_secret_handle: None,
+            client_id: Some("cid".to_owned()),
+            issuer: Some(format!("{}/auth", server.base_url)),
+            token_endpoint: format!("{}/auth/token", server.base_url),
+            authorization_endpoint: format!("{}/auth/authorize", server.base_url),
+            resource: None,
+            resource_is_fallback: false,
+            granted_scopes: vec!["read".to_owned()],
+            expires_at_unix_ms: u64::MAX,
+            expires_inferred: false,
+        })
+        .await;
+
+    let headers = vec![r#"Bearer error="insufficient_scope""#.to_owned()];
+    let (res_a, res_b) = tokio::join!(
+        coordinator.handle_auth_challenge(403, &headers, consent.as_ref()),
+        coordinator.handle_auth_challenge(403, &headers, consent.as_ref()),
+    );
+    let outcomes = [res_a.unwrap(), res_b.unwrap()];
+    assert_eq!(consent.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        outcomes
+            .iter()
+            .any(|item| matches!(item, StepUpReauthOutcome::SteppedUp { .. }))
+    );
+    assert!(
+        outcomes
+            .iter()
+            .any(|item| matches!(item, StepUpReauthOutcome::Reused { .. }))
+    );
+}

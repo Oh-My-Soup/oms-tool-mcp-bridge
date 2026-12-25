@@ -367,12 +367,22 @@ impl McpOAuthReauthCoordinator {
         www_authenticate: &[String],
         consent: &dyn OAuthConsentHandler,
     ) -> Result<StepUpReauthOutcome, McpError> {
-        let observed_generation = self.auth_state.lock().await.generation;
+        let (observed_generation, observed_scopes) = {
+            let state = self.auth_state.lock().await;
+            (
+                state.generation,
+                state
+                    .handle
+                    .as_ref()
+                    .map_or_else(Vec::new, |handle| handle.granted_scopes.clone()),
+            )
+        };
         self.handle_auth_challenge_with_generation(
             status,
             www_authenticate,
             consent,
             observed_generation,
+            &observed_scopes,
         )
         .await
     }
@@ -383,6 +393,7 @@ impl McpOAuthReauthCoordinator {
         www_authenticate: &[String],
         consent: &dyn OAuthConsentHandler,
         observed_generation: u64,
+        observed_scopes: &[String],
     ) -> Result<StepUpReauthOutcome, McpError> {
         let step_up_challenge = extract_insufficient_scope(www_authenticate);
         if status == 403 && step_up_challenge.is_none() {
@@ -408,13 +419,37 @@ impl McpOAuthReauthCoordinator {
             existing.as_ref(),
             &self.config.configured_scopes,
         ) {
+            let mut discovered_opt: Option<OAuthDiscoveryResult> = None;
+
             if current_generation > observed_generation {
                 if let Some(ref current) = existing {
-                    let scopes_covered = step_up
-                        .requested_scopes
-                        .iter()
-                        .all(|req| current.granted_scopes.iter().any(|granted| granted == req));
-                    if scopes_covered {
+                    let effective_required_scopes: &[String] =
+                        if !step_up.requested_scopes.is_empty() {
+                            step_up.requested_scopes.as_slice()
+                        } else if !self.config.configured_scopes.is_empty() {
+                            self.config.configured_scopes.as_slice()
+                        } else {
+                            let discovered = self.discover(www_authenticate).await?;
+                            discovered_opt = Some(discovered);
+                            discovered_opt
+                                .as_ref()
+                                .map_or(&[][..], |item| item.scopes.as_slice())
+                        };
+
+                    let can_reuse = if !step_up.requested_scopes.is_empty() {
+                        scopes_cover_all(&current.granted_scopes, effective_required_scopes)
+                    } else if !effective_required_scopes.is_empty() {
+                        scopes_cover_all(&current.granted_scopes, effective_required_scopes)
+                            && scopes_gained_new(observed_scopes, &current.granted_scopes)
+                    } else {
+                        // When RFC 6750 `insufficient_scope` omits `scope=` and neither
+                        // configured nor discovered metadata defines required scopes, never treat
+                        // a mere generation bump (e.g., 401 token refresh) without an expanded
+                        // scope set as satisfying `insufficient_scope`.
+                        scopes_strictly_expanded(observed_scopes, &current.granted_scopes)
+                    };
+
+                    if can_reuse {
                         return Ok(StepUpReauthOutcome::Reused {
                             handle: current.clone(),
                         });
@@ -422,7 +457,10 @@ impl McpOAuthReauthCoordinator {
                 }
             }
 
-            let discovered = self.discover(www_authenticate).await?;
+            let discovered = match discovered_opt {
+                Some(meta) => meta,
+                None => self.discover(www_authenticate).await?,
+            };
             let existing_scopes = existing
                 .as_ref()
                 .map_or(&[][..], |handle| handle.granted_scopes.as_slice());
@@ -503,7 +541,7 @@ impl McpOAuthReauthCoordinator {
             .min(HARD_MAX_STEP_UP_ATTEMPTS);
 
         for attempt in 0..=max_attempts {
-            let (active_handle, observed_generation) = {
+            let (active_handle, observed_generation, observed_scopes) = {
                 let state = self.auth_state.lock().await;
                 (
                     state
@@ -511,6 +549,10 @@ impl McpOAuthReauthCoordinator {
                         .as_ref()
                         .map(|handle| handle.access_token_handle.clone()),
                     state.generation,
+                    state
+                        .handle
+                        .as_ref()
+                        .map_or_else(Vec::new, |handle| handle.granted_scopes.clone()),
                 )
             };
 
@@ -537,6 +579,7 @@ impl McpOAuthReauthCoordinator {
                             &www_authenticate,
                             consent,
                             observed_generation,
+                            &observed_scopes,
                         )
                         .await?;
                 }
@@ -728,6 +771,22 @@ impl McpOAuthReauthCoordinator {
 
         Ok(token_handle)
     }
+}
+
+fn scopes_cover_all(granted: &[String], required: &[String]) -> bool {
+    required
+        .iter()
+        .all(|req| granted.iter().any(|item| item == req))
+}
+
+fn scopes_gained_new(before: &[String], after: &[String]) -> bool {
+    after
+        .iter()
+        .any(|granted| !before.iter().any(|prior| prior == granted))
+}
+
+fn scopes_strictly_expanded(before: &[String], after: &[String]) -> bool {
+    scopes_cover_all(after, before) && scopes_gained_new(before, after)
 }
 
 fn same_authorization_server(
