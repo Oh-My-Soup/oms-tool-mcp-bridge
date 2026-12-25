@@ -338,7 +338,7 @@ fn validate_percent_escapes_and_scan(raw: &str) -> Result<(), McpError> {
     for _ in 0..MAX_DECODE_SCAN_PASSES {
         let decoded = percent_decode_strict(&current)?;
         if decoded == current {
-            break;
+            return Ok(());
         }
         for byte in decoded.bytes() {
             if byte < 0x20 || byte == 0x7F {
@@ -360,6 +360,13 @@ fn validate_percent_escapes_and_scan(raw: &str) -> Result<(), McpError> {
         }
         reject_decoded_traversal(&decoded)?;
         current = decoded;
+    }
+
+    // Fail closed if decoding still has not reached a fixed point after MAX_DECODE_SCAN_PASSES.
+    if percent_decode_strict(&current)? != current {
+        return Err(McpError::InvalidDescriptor(format!(
+            "MCP resource URI exceeds maximum nested percent-encoding depth ({MAX_DECODE_SCAN_PASSES} passes)"
+        )));
     }
     Ok(())
 }
@@ -497,6 +504,11 @@ fn normalize_nested_scheme_uri(scheme: &str, rest: &str) -> Result<String, McpEr
         }
 
         let Some(path_tail) = raw_path else {
+            if authority.is_empty() {
+                return Err(McpError::InvalidDescriptor(format!(
+                    "nested MCP resource URI `{lower_scheme}://` must specify an authority or path"
+                )));
+            }
             return Ok(format!("{lower_scheme}://{authority}"));
         };
         let trailing_slash = path_tail.ends_with('/') && path_tail != "/";
@@ -662,6 +674,13 @@ mod tests {
             "mcp://docs/https://user:secret@host/path",
             "mcp://docs/bidi\u{202E}name",
             "mcp://docs/has space",
+            "mcp://docs/%2525252e%2525252e/secret",
+            "mcp://docs/foo%25252500bar",
+            "mcp://docs/foo%2525250d%2525250a",
+            "mcp://docs/foo%2525255cbar",
+            "mcp://docs/file://",
+            "mcp://docs/file://?q=1",
+            "mcp://docs/file://#frag",
         ];
 
         for raw in forbidden {
@@ -692,5 +711,9 @@ mod tests {
         // Attempting to smuggle traversal through a template variable fails closed!
         let evil_vars = BTreeMap::from([("id".to_owned(), "../secret".to_owned())]);
         assert!(expand_uri_template("docs://api/users/{id}", &evil_vars).is_err());
+
+        // Multi-layer percent-encoded traversal in template variables also fails closed!
+        let deep_evil_vars = BTreeMap::from([("id".to_owned(), "%25252e%25252e".to_owned())]);
+        assert!(expand_uri_template("docs://api/users/{id}", &deep_evil_vars).is_err());
     }
 }

@@ -109,9 +109,10 @@ where
         let batch = parse_page(&page)?;
         let next_total = items.len().saturating_add(batch.len());
         if next_total > max_items {
-            return Err(McpError::PayloadTooLarge {
-                max_bytes: max_items,
-                actual_bytes: next_total,
+            return Err(McpError::TooManyItems {
+                kind: method.to_owned(),
+                max_items,
+                actual_items: next_total,
             });
         }
         items.extend(batch);
@@ -630,6 +631,25 @@ mod tests {
         let endless =
             list_all_tools(|_| ready(Ok(json!({ "tools": [], "nextCursor": "x" })))).await;
         assert!(matches!(endless, Err(McpError::Protocol(_))), "{endless:?}");
+
+        let capped = list_all_pages(
+            "resources/list",
+            2,
+            |page| Ok(page["items"].as_array().cloned().unwrap_or_default()),
+            |_| ready(Ok(json!({ "items": [1, 2, 3] }))),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &capped,
+            McpError::TooManyItems {
+                kind,
+                max_items: 2,
+                actual_items: 3
+            } if kind == "resources/list"
+        ));
+        assert!(capped.to_string().contains("items"));
+        assert!(!capped.to_string().contains("bytes"));
     }
 
     #[test]

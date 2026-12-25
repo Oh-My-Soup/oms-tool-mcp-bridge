@@ -9,7 +9,10 @@ use std::{
     collections::BTreeMap,
     env,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,14 +26,18 @@ use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_provider_support::media::encode_base64;
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use oms_tool_mcp_bridge::{
-    HttpBrokerEpochs, LegacySseMcpClient, MAX_MCP_URI_BYTES, McpClientConfig, McpError, McpManager,
-    McpManagerEvent, McpPromptArgValue, McpPromptArgument, McpPromptInfo, McpResourcePayload,
-    McpResourceUri, McpServerPrincipal, McpTransportClient, StdioMcpClient,
-    StreamableHttpMcpClient, expand_uri_template, map_prompt_arguments, match_uri_template,
-    validate_prompt_arguments, validate_typed_prompt_arguments,
+    HttpBrokerEpochs, LegacySseMcpClient, MAX_MCP_URI_BYTES, MAX_NOTIFICATION_QUEUE,
+    MAX_PROMPT_MESSAGES, MAX_RESOURCE_CONTENT_ITEMS, McpCallResult, McpClientConfig, McpError,
+    McpManager, McpManagerEvent, McpPromptArgValue, McpPromptArgument, McpPromptInfo,
+    McpPromptResult, McpPromptsCapability, McpResourceInfo, McpResourcePayload,
+    McpResourceReadResult, McpResourceTemplateInfo, McpResourceUri, McpResourcesCapability,
+    McpServerCapabilities, McpServerInfo, McpServerNotification, McpServerPrincipal, McpToolInfo,
+    McpTransportClient, StdioMcpClient, StreamableHttpMcpClient, expand_uri_template,
+    map_prompt_arguments, match_uri_template, validate_prompt_arguments,
+    validate_typed_prompt_arguments,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 fn mock_mcp_server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_mcp_server"))
@@ -832,4 +839,224 @@ fn prompt_argument_mapping_and_typed_validation_reject_invalid_inputs() {
         ("strict".to_owned(), McpPromptArgValue::Float(f64::INFINITY)),
     ]);
     assert!(validate_typed_prompt_arguments(&prompt, &inf).is_err());
+}
+
+struct LaggingMockClient {
+    principal: Arc<McpServerPrincipal>,
+    info: McpServerInfo,
+    caps: McpServerCapabilities,
+    notifications: broadcast::Sender<McpServerNotification>,
+    resource_fetches: AtomicUsize,
+    prompt_fetches: AtomicUsize,
+}
+
+#[async_trait]
+impl McpTransportClient for LaggingMockClient {
+    fn principal(&self) -> &Arc<McpServerPrincipal> {
+        &self.principal
+    }
+
+    fn server_info(&self) -> &McpServerInfo {
+        &self.info
+    }
+
+    fn server_capabilities(&self) -> McpServerCapabilities {
+        self.caps.clone()
+    }
+
+    async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn call_tool(&self, _name: &str, _arguments: Value) -> Result<McpCallResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        let count = self.resource_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(vec![McpResourceInfo {
+            uri: format!("docs://v{count}"),
+            name: format!("v{count}"),
+            title: None,
+            description: None,
+            mime_type: None,
+            size: None,
+            annotations: None,
+        }])
+    }
+
+    async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplateInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn read_resource(&self, _uri: &str) -> Result<McpResourceReadResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        let count = self.prompt_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(vec![McpPromptInfo {
+            name: format!("prompt_v{count}"),
+            title: None,
+            description: None,
+            arguments: Vec::new(),
+        }])
+    }
+
+    async fn get_prompt(
+        &self,
+        _name: &str,
+        _arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {
+        Some(self.notifications.subscribe())
+    }
+}
+
+#[tokio::test]
+async fn manager_invalidates_cached_resources_and_prompts_when_notifications_lag() {
+    let session_id = SessionId::new(209);
+    let principal = make_http_principal("lag-srv", session_id, "domain-lag");
+    let (tx, _) = broadcast::channel(4);
+    let client = Arc::new(LaggingMockClient {
+        principal,
+        info: McpServerInfo {
+            name: "lag-mock".to_owned(),
+            version: "1.0.0".to_owned(),
+            protocol_version: "2025-03-26".to_owned(),
+        },
+        caps: McpServerCapabilities {
+            tools: None,
+            resources: Some(McpResourcesCapability {
+                subscribe: false,
+                list_changed: true,
+            }),
+            prompts: Some(McpPromptsCapability { list_changed: true }),
+        },
+        notifications: tx.clone(),
+        resource_fetches: AtomicUsize::new(0),
+        prompt_fetches: AtomicUsize::new(0),
+    });
+
+    let manager = McpManager::new(session_id);
+    manager.register_server(client.clone()).await.unwrap();
+
+    // Prime both resource and prompt caches.
+    let initial_res = manager.list_server_resources("lag-srv").await.unwrap();
+    let initial_prompts = manager.list_server_prompts("lag-srv").await.unwrap();
+    assert_eq!(initial_res[0].uri, "docs://v1");
+    assert_eq!(initial_prompts[0].name, "prompt_v1");
+
+    // Overflow the bounded notification queue synchronously so the forwarder sees RecvError::Lagged.
+    for idx in 0..MAX_NOTIFICATION_QUEUE {
+        drop(tx.send(McpServerNotification::Other {
+            method: format!("notifications/burst/{idx}"),
+            params: json!({}),
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Next reads must reload fresh snapshots from the server rather than serving stale caches.
+    let reloaded_res = manager.list_server_resources("lag-srv").await.unwrap();
+    let reloaded_prompts = manager.list_server_prompts("lag-srv").await.unwrap();
+    assert_eq!(reloaded_res[0].uri, "docs://v2");
+    assert_eq!(reloaded_prompts[0].name, "prompt_v2");
+}
+
+struct ExcessItemBroker;
+
+#[async_trait]
+impl HttpCredentialBroker for ExcessItemBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let parsed: Value = serde_json::from_slice(&req.body).unwrap();
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let id = parsed.get("id").cloned();
+        let body = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "resources": {}, "prompts": {} },
+                    "serverInfo": { "name": "excess-mock", "version": "1.0.0" }
+                }
+            }),
+            "notifications/initialized" => json!({}),
+            "resources/read" => {
+                let items: Vec<Value> = (0..=MAX_RESOURCE_CONTENT_ITEMS)
+                    .map(|idx| json!({ "uri": format!("docs://{idx}"), "text": "x" }))
+                    .collect();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "contents": items }
+                })
+            }
+            "prompts/get" => {
+                let messages: Vec<Value> = (0..=MAX_PROMPT_MESSAGES)
+                    .map(|_| json!({ "role": "user", "content": { "type": "text", "text": "x" } }))
+                    .collect();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "messages": messages }
+                })
+            }
+            other => panic!("unexpected method `{other}`"),
+        };
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn item_and_message_count_limits_report_too_many_items_not_bytes() {
+    let principal = make_http_principal("excess-srv", SessionId::new(210), "domain-excess");
+    let client = StreamableHttpMcpClient::connect(
+        principal,
+        "https://mcp.example.test/rpc",
+        Arc::new(ExcessItemBroker),
+        None,
+        None,
+        None,
+        HttpBrokerEpochs::default(),
+        McpClientConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let res_err = client.read_resource("docs://many").await.unwrap_err();
+    assert!(matches!(
+        &res_err,
+        McpError::TooManyItems {
+            max_items,
+            actual_items,
+            ..
+        } if *max_items == MAX_RESOURCE_CONTENT_ITEMS && *actual_items == MAX_RESOURCE_CONTENT_ITEMS + 1
+    ));
+    assert!(res_err.to_string().contains("items"));
+    assert!(!res_err.to_string().contains("bytes"));
+
+    let prompt_err = client
+        .get_prompt("many_msgs", &BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &prompt_err,
+        McpError::TooManyItems {
+            max_items,
+            actual_items,
+            ..
+        } if *max_items == MAX_PROMPT_MESSAGES && *actual_items == MAX_PROMPT_MESSAGES + 1
+    ));
+    assert!(prompt_err.to_string().contains("items"));
+    assert!(!prompt_err.to_string().contains("bytes"));
 }

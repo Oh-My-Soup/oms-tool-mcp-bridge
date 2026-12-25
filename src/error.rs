@@ -109,6 +109,14 @@ pub enum McpError {
         max_bytes: usize,
         actual_bytes: usize,
     },
+
+    /// MCP response or paginated list exceeded the configured item or message count bound (`CS-37`).
+    #[error("MCP {kind} count ({actual_items} items) exceeded maximum of {max_items} items")]
+    TooManyItems {
+        kind: String,
+        max_items: usize,
+        actual_items: usize,
+    },
 }
 
 impl From<McpError> for SdkError {
@@ -124,7 +132,9 @@ impl From<McpError> for SdkError {
             | McpError::OAuth(_) => Self::CapabilityDenied(err.to_string()),
             McpError::InvalidDescriptor(msg) => Self::InvalidArgument(msg),
             McpError::ResourceNotFound(msg) | McpError::PromptNotFound(msg) => Self::NotFound(msg),
-            McpError::PayloadTooLarge { .. } => Self::InvalidArgument(err.to_string()),
+            McpError::PayloadTooLarge { .. } | McpError::TooManyItems { .. } => {
+                Self::InvalidArgument(err.to_string())
+            }
             McpError::HttpRequest(error) => error,
             McpError::Timeout { .. } => Self::TimedOut(err.to_string()),
             // The server got the request, but its answer is missing or unusable.

@@ -348,9 +348,10 @@ pub(super) fn parse_prompt_result(
             McpError::Protocol("MCP prompts/get result missing `messages` array".to_owned())
         })?;
     if raw_messages.len() > MAX_PROMPT_MESSAGES {
-        return Err(McpError::PayloadTooLarge {
-            max_bytes: MAX_PROMPT_MESSAGES,
-            actual_bytes: raw_messages.len(),
+        return Err(McpError::TooManyItems {
+            kind: "prompts/get message".to_owned(),
+            max_items: MAX_PROMPT_MESSAGES,
+            actual_items: raw_messages.len(),
         });
     }
 

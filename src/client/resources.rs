@@ -320,9 +320,10 @@ pub(super) fn parse_resource_read_result(
             McpError::Protocol("MCP resources/read result missing `contents` array".to_owned())
         })?;
     if items.len() > MAX_RESOURCE_CONTENT_ITEMS {
-        return Err(McpError::PayloadTooLarge {
-            max_bytes: MAX_RESOURCE_CONTENT_ITEMS,
-            actual_bytes: items.len(),
+        return Err(McpError::TooManyItems {
+            kind: "resources/read content".to_owned(),
+            max_items: MAX_RESOURCE_CONTENT_ITEMS,
+            actual_items: items.len(),
         });
     }
 

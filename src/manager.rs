@@ -678,7 +678,17 @@ async fn run_notification_forwarder(
     loop {
         let notification = match rx.recv().await {
             Ok(item) => item,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                // Dropped notifications may include list_changed invalidations; fail safe by
+                // clearing cached resource, template, and prompt snapshots for this server.
+                let mut guard = state.lock().await;
+                if let Some(entry) = guard.servers.get_mut(&server_id) {
+                    entry.resources = None;
+                    entry.templates = None;
+                    entry.prompts = None;
+                }
+                continue;
+            }
             Err(broadcast::error::RecvError::Closed) => break,
         };
 
