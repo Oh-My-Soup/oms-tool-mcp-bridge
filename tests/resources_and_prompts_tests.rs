@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,7 +37,7 @@ use oms_tool_mcp_bridge::{
     validate_typed_prompt_arguments,
 };
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 fn mock_mcp_server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_mcp_server"))
@@ -943,6 +943,7 @@ async fn manager_invalidates_cached_resources_and_prompts_when_notifications_lag
 
     let manager = McpManager::new(session_id);
     manager.register_server(client.clone()).await.unwrap();
+    let mut manager_events = manager.subscribe_events();
 
     // Prime both resource and prompt caches.
     let initial_res = manager.list_server_resources("lag-srv").await.unwrap();
@@ -950,20 +951,295 @@ async fn manager_invalidates_cached_resources_and_prompts_when_notifications_lag
     assert_eq!(initial_res[0].uri, "docs://v1");
     assert_eq!(initial_prompts[0].name, "prompt_v1");
 
-    // Overflow the bounded notification queue synchronously so the forwarder sees RecvError::Lagged.
+    // Overflow the bounded notification queue synchronously so the forwarder sees RecvError::Lagged,
+    // followed by a sentinel notification proving the forwarder processed the lag invalidation.
     for idx in 0..MAX_NOTIFICATION_QUEUE {
         drop(tx.send(McpServerNotification::Other {
             method: format!("notifications/burst/{idx}"),
             params: json!({}),
         }));
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(tx.send(McpServerNotification::Other {
+        method: "notifications/sentinel/after_lag".to_owned(),
+        params: json!({}),
+    }));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match manager_events.recv().await {
+                Ok(McpManagerEvent::Other {
+                    server_id, method, ..
+                }) if server_id == "lag-srv" && method == "notifications/sentinel/after_lag" => {
+                    break;
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("manager event stream closed before sentinel arrived");
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for lag-invalidation sentinel notification");
 
     // Next reads must reload fresh snapshots from the server rather than serving stale caches.
     let reloaded_res = manager.list_server_resources("lag-srv").await.unwrap();
     let reloaded_prompts = manager.list_server_prompts("lag-srv").await.unwrap();
     assert_eq!(reloaded_res[0].uri, "docs://v2");
     assert_eq!(reloaded_prompts[0].name, "prompt_v2");
+}
+
+struct PausableMockClient {
+    principal: Arc<McpServerPrincipal>,
+    info: McpServerInfo,
+    caps: McpServerCapabilities,
+    notifications: broadcast::Sender<McpServerNotification>,
+    label: String,
+    resources_revision: AtomicU64,
+    prompts_revision: AtomicU64,
+    resource_fetches: AtomicUsize,
+    prompt_fetches: AtomicUsize,
+    pause_first_resource_entered: Option<Arc<Notify>>,
+    pause_first_resource_release: Option<Arc<Notify>>,
+    pause_first_prompt_entered: Option<Arc<Notify>>,
+    pause_first_prompt_release: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl McpTransportClient for PausableMockClient {
+    fn principal(&self) -> &Arc<McpServerPrincipal> {
+        &self.principal
+    }
+
+    fn server_info(&self) -> &McpServerInfo {
+        &self.info
+    }
+
+    fn server_capabilities(&self) -> McpServerCapabilities {
+        self.caps.clone()
+    }
+
+    async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn call_tool(&self, _name: &str, _arguments: Value) -> Result<McpCallResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        let seq = self.resource_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+        if seq == 1 {
+            if let (Some(entered), Some(release)) = (
+                self.pause_first_resource_entered.as_ref(),
+                self.pause_first_resource_release.as_ref(),
+            ) {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        Ok(vec![McpResourceInfo {
+            uri: format!("docs://{}/res-v{seq}", self.label),
+            name: format!("{}-res-v{seq}", self.label),
+            title: None,
+            description: None,
+            mime_type: None,
+            size: None,
+            annotations: None,
+        }])
+    }
+
+    async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplateInfo>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn read_resource(&self, _uri: &str) -> Result<McpResourceReadResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        let seq = self.prompt_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+        if seq == 1 {
+            if let (Some(entered), Some(release)) = (
+                self.pause_first_prompt_entered.as_ref(),
+                self.pause_first_prompt_release.as_ref(),
+            ) {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        Ok(vec![McpPromptInfo {
+            name: format!("{}_prompt_v{seq}", self.label),
+            title: None,
+            description: None,
+            arguments: Vec::new(),
+        }])
+    }
+
+    async fn get_prompt(
+        &self,
+        _name: &str,
+        _arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        Err(McpError::Protocol("unused".to_owned()))
+    }
+
+    fn resources_list_revision(&self) -> u64 {
+        self.resources_revision.load(Ordering::SeqCst)
+    }
+
+    fn prompts_list_revision(&self) -> u64 {
+        self.prompts_revision.load(Ordering::SeqCst)
+    }
+
+    fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {
+        Some(self.notifications.subscribe())
+    }
+}
+
+#[tokio::test]
+async fn in_flight_refresh_does_not_overwrite_cache_after_list_changed_or_reregister() {
+    let session_id = SessionId::new(211);
+    let caps = McpServerCapabilities {
+        tools: None,
+        resources: Some(McpResourcesCapability {
+            subscribe: false,
+            list_changed: true,
+        }),
+        prompts: Some(McpPromptsCapability { list_changed: true }),
+    };
+
+    // Case A: list_changed bumps revision while refresh_resources and refresh_prompts are in flight.
+    let res_entered = Arc::new(Notify::new());
+    let res_release = Arc::new(Notify::new());
+    let prompt_entered = Arc::new(Notify::new());
+    let prompt_release = Arc::new(Notify::new());
+    let (rev_tx, _) = broadcast::channel(16);
+    let rev_client = Arc::new(PausableMockClient {
+        principal: make_http_principal("race-srv", session_id, "domain-race"),
+        info: McpServerInfo {
+            name: "race-mock".to_owned(),
+            version: "1.0.0".to_owned(),
+            protocol_version: "2025-03-26".to_owned(),
+        },
+        caps: caps.clone(),
+        notifications: rev_tx.clone(),
+        label: "rev".to_owned(),
+        resources_revision: AtomicU64::new(0),
+        prompts_revision: AtomicU64::new(0),
+        resource_fetches: AtomicUsize::new(0),
+        prompt_fetches: AtomicUsize::new(0),
+        pause_first_resource_entered: Some(Arc::clone(&res_entered)),
+        pause_first_resource_release: Some(Arc::clone(&res_release)),
+        pause_first_prompt_entered: Some(Arc::clone(&prompt_entered)),
+        pause_first_prompt_release: Some(Arc::clone(&prompt_release)),
+    });
+
+    let manager = Arc::new(McpManager::new(session_id));
+    manager.register_server(rev_client.clone()).await.unwrap();
+
+    // Start in-flight resources refresh and race a resources/list_changed revision bump.
+    let res_task = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.refresh_resources("race-srv").await.unwrap() })
+    };
+    res_entered.notified().await;
+    rev_client.resources_revision.fetch_add(1, Ordering::SeqCst);
+    drop(rev_tx.send(McpServerNotification::ResourcesListChanged { revision: 1 }));
+    res_release.notify_one();
+    let stale_res = res_task.await.unwrap();
+    assert_eq!(stale_res.resources[0].uri, "docs://rev/res-v1");
+
+    // Cache must NOT have been populated with stale v1; next read must fetch fresh v2.
+    let fresh_res = manager.list_server_resources("race-srv").await.unwrap();
+    assert_eq!(fresh_res[0].uri, "docs://rev/res-v2");
+
+    // Start in-flight prompts refresh and race a prompts/list_changed revision bump.
+    let prompt_task = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.refresh_prompts("race-srv").await.unwrap() })
+    };
+    prompt_entered.notified().await;
+    rev_client.prompts_revision.fetch_add(1, Ordering::SeqCst);
+    drop(rev_tx.send(McpServerNotification::PromptsListChanged { revision: 1 }));
+    prompt_release.notify_one();
+    let stale_prompts = prompt_task.await.unwrap();
+    assert_eq!(stale_prompts[0].name, "rev_prompt_v1");
+
+    // Cache must NOT have been populated with stale v1; next read must fetch fresh v2.
+    let fresh_prompts = manager.list_server_prompts("race-srv").await.unwrap();
+    assert_eq!(fresh_prompts[0].name, "rev_prompt_v2");
+
+    // Case B: register_server replaces the client while old refresh_resources & refresh_prompts are in flight.
+    let old_res_entered = Arc::new(Notify::new());
+    let old_res_release = Arc::new(Notify::new());
+    let old_prompt_entered = Arc::new(Notify::new());
+    let old_prompt_release = Arc::new(Notify::new());
+    let (old_tx, _) = broadcast::channel(16);
+    let old_client = Arc::new(PausableMockClient {
+        principal: make_http_principal("swap-srv", session_id, "domain-swap"),
+        info: McpServerInfo {
+            name: "old-mock".to_owned(),
+            version: "1.0.0".to_owned(),
+            protocol_version: "2025-03-26".to_owned(),
+        },
+        caps: caps.clone(),
+        notifications: old_tx,
+        label: "old".to_owned(),
+        resources_revision: AtomicU64::new(0),
+        prompts_revision: AtomicU64::new(0),
+        resource_fetches: AtomicUsize::new(0),
+        prompt_fetches: AtomicUsize::new(0),
+        pause_first_resource_entered: Some(Arc::clone(&old_res_entered)),
+        pause_first_resource_release: Some(Arc::clone(&old_res_release)),
+        pause_first_prompt_entered: Some(Arc::clone(&old_prompt_entered)),
+        pause_first_prompt_release: Some(Arc::clone(&old_prompt_release)),
+    });
+    let (new_tx, _) = broadcast::channel(16);
+    let new_client = Arc::new(PausableMockClient {
+        principal: make_http_principal("swap-srv", session_id, "domain-swap"),
+        info: McpServerInfo {
+            name: "new-mock".to_owned(),
+            version: "2.0.0".to_owned(),
+            protocol_version: "2025-03-26".to_owned(),
+        },
+        caps,
+        notifications: new_tx,
+        label: "new".to_owned(),
+        resources_revision: AtomicU64::new(0),
+        prompts_revision: AtomicU64::new(0),
+        resource_fetches: AtomicUsize::new(0),
+        prompt_fetches: AtomicUsize::new(0),
+        pause_first_resource_entered: None,
+        pause_first_resource_release: None,
+        pause_first_prompt_entered: None,
+        pause_first_prompt_release: None,
+    });
+
+    manager.register_server(old_client).await.unwrap();
+    let old_res_task = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.refresh_resources("swap-srv").await.unwrap() })
+    };
+    let old_prompt_task = {
+        let mgr = Arc::clone(&manager);
+        tokio::spawn(async move { mgr.refresh_prompts("swap-srv").await.unwrap() })
+    };
+    old_res_entered.notified().await;
+    old_prompt_entered.notified().await;
+
+    // Replace server entry with `new_client` before the old client's RPCs finish.
+    manager.register_server(new_client).await.unwrap();
+    old_res_release.notify_one();
+    old_prompt_release.notify_one();
+    let _ = old_res_task.await.unwrap();
+    let _ = old_prompt_task.await.unwrap();
+
+    // Subsequent reads must serve `new_client`'s snapshots, never `old_client`'s stale data.
+    let swapped_res = manager.list_server_resources("swap-srv").await.unwrap();
+    let swapped_prompts = manager.list_server_prompts("swap-srv").await.unwrap();
+    assert_eq!(swapped_res[0].uri, "docs://new/res-v1");
+    assert_eq!(swapped_prompts[0].name, "new_prompt_v1");
 }
 
 struct ExcessItemBroker;

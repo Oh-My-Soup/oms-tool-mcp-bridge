@@ -6,7 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use oms_contracts::SessionId;
@@ -81,7 +81,11 @@ struct ManagedServer {
     client: Arc<dyn McpTransportClient>,
     resources: Option<Vec<McpResourceInfo>>,
     templates: Option<Vec<McpResourceTemplateInfo>>,
+    resources_cached_revision: Option<u64>,
+    resources_invalidation_epoch: u64,
     prompts: Option<Vec<McpPromptInfo>>,
+    prompts_cached_revision: Option<u64>,
+    prompts_invalidation_epoch: u64,
     subscribed_uris: BTreeSet<String>,
     listener_task: Option<JoinHandle<()>>,
 }
@@ -172,7 +176,14 @@ impl McpManager {
             let state_ref = Arc::clone(&self.state);
             let events_tx = self.events.clone();
             let sid = server_id.clone();
-            tokio::spawn(run_notification_forwarder(sid, rx, state_ref, events_tx))
+            let client_weak = Arc::downgrade(&client);
+            tokio::spawn(run_notification_forwarder(
+                sid,
+                client_weak,
+                rx,
+                state_ref,
+                events_tx,
+            ))
         });
 
         let mut guard = self.state.lock().await;
@@ -191,7 +202,11 @@ impl McpManager {
                 client,
                 resources: None,
                 templates: None,
+                resources_cached_revision: None,
+                resources_invalidation_epoch: 0,
                 prompts: None,
+                prompts_cached_revision: None,
+                prompts_invalidation_epoch: 0,
                 subscribed_uris: BTreeSet::new(),
                 listener_task,
             },
@@ -240,7 +255,19 @@ impl McpManager {
         &self,
         server_id: &str,
     ) -> Result<McpServerResourcesSnapshot, McpError> {
-        let client = self.active_client(server_id).await?;
+        let (client, revision_before, invalidation_before) = {
+            let guard = self.state.lock().await;
+            let entry = guard.servers.get(server_id).ok_or_else(|| {
+                McpError::ResourceNotFound(format!("MCP server `{server_id}` is not registered"))
+            })?;
+            entry.client.principal().check_active()?;
+            (
+                Arc::clone(&entry.client),
+                entry.client.resources_list_revision(),
+                entry.resources_invalidation_epoch,
+            )
+        };
+
         let caps = client.server_capabilities();
         let (resources, templates) = if caps.supports_resources() {
             let list = client.list_resources().await?;
@@ -252,8 +279,14 @@ impl McpManager {
 
         let mut guard = self.state.lock().await;
         if let Some(entry) = guard.servers.get_mut(server_id) {
-            entry.resources = Some(resources.clone());
-            entry.templates = Some(templates.clone());
+            if Arc::ptr_eq(&entry.client, &client)
+                && client.resources_list_revision() == revision_before
+                && entry.resources_invalidation_epoch == invalidation_before
+            {
+                entry.resources = Some(resources.clone());
+                entry.templates = Some(templates.clone());
+                entry.resources_cached_revision = Some(revision_before);
+            }
         }
         Ok(McpServerResourcesSnapshot {
             resources,
@@ -272,7 +305,11 @@ impl McpManager {
                 McpError::ResourceNotFound(format!("MCP server `{server_id}` is not registered"))
             })?;
             entry.client.principal().check_active()?;
-            entry.resources.clone()
+            if entry.resources_cached_revision == Some(entry.client.resources_list_revision()) {
+                entry.resources.clone()
+            } else {
+                None
+            }
         };
         if let Some(resources) = cached {
             return Ok(resources);
@@ -291,7 +328,11 @@ impl McpManager {
                 McpError::ResourceNotFound(format!("MCP server `{server_id}` is not registered"))
             })?;
             entry.client.principal().check_active()?;
-            entry.templates.clone()
+            if entry.resources_cached_revision == Some(entry.client.resources_list_revision()) {
+                entry.templates.clone()
+            } else {
+                None
+            }
         };
         if let Some(templates) = cached {
             return Ok(templates);
@@ -493,7 +534,19 @@ impl McpManager {
 
     /// Refresh advertised prompts for `server_id` from the remote server.
     pub async fn refresh_prompts(&self, server_id: &str) -> Result<Vec<McpPromptInfo>, McpError> {
-        let client = self.active_client(server_id).await?;
+        let (client, revision_before, invalidation_before) = {
+            let guard = self.state.lock().await;
+            let entry = guard.servers.get(server_id).ok_or_else(|| {
+                McpError::PromptNotFound(format!("MCP server `{server_id}` is not registered"))
+            })?;
+            entry.client.principal().check_active()?;
+            (
+                Arc::clone(&entry.client),
+                entry.client.prompts_list_revision(),
+                entry.prompts_invalidation_epoch,
+            )
+        };
+
         let prompts = if client.server_capabilities().supports_prompts() {
             client.list_prompts().await?
         } else {
@@ -502,7 +555,13 @@ impl McpManager {
 
         let mut guard = self.state.lock().await;
         if let Some(entry) = guard.servers.get_mut(server_id) {
-            entry.prompts = Some(prompts.clone());
+            if Arc::ptr_eq(&entry.client, &client)
+                && client.prompts_list_revision() == revision_before
+                && entry.prompts_invalidation_epoch == invalidation_before
+            {
+                entry.prompts = Some(prompts.clone());
+                entry.prompts_cached_revision = Some(revision_before);
+            }
         }
         Ok(prompts)
     }
@@ -518,7 +577,11 @@ impl McpManager {
                 McpError::PromptNotFound(format!("MCP server `{server_id}` is not registered"))
             })?;
             entry.client.principal().check_active()?;
-            entry.prompts.clone()
+            if entry.prompts_cached_revision == Some(entry.client.prompts_list_revision()) {
+                entry.prompts.clone()
+            } else {
+                None
+            }
         };
         if let Some(prompts) = cached {
             return Ok(prompts);
@@ -671,6 +734,7 @@ impl McpManager {
 
 async fn run_notification_forwarder(
     server_id: String,
+    client_weak: Weak<dyn McpTransportClient>,
     mut rx: broadcast::Receiver<McpServerNotification>,
     state: Arc<Mutex<ManagerState>>,
     events: broadcast::Sender<McpManagerEvent>,
@@ -681,15 +745,30 @@ async fn run_notification_forwarder(
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Dropped notifications may include list_changed invalidations; fail safe by
                 // clearing cached resource, template, and prompt snapshots for this server.
+                let Some(live_client) = client_weak.upgrade() else {
+                    break;
+                };
                 let mut guard = state.lock().await;
                 if let Some(entry) = guard.servers.get_mut(&server_id) {
-                    entry.resources = None;
-                    entry.templates = None;
-                    entry.prompts = None;
+                    if Arc::ptr_eq(&entry.client, &live_client) {
+                        entry.resources = None;
+                        entry.templates = None;
+                        entry.resources_cached_revision = None;
+                        entry.resources_invalidation_epoch =
+                            entry.resources_invalidation_epoch.saturating_add(1);
+                        entry.prompts = None;
+                        entry.prompts_cached_revision = None;
+                        entry.prompts_invalidation_epoch =
+                            entry.prompts_invalidation_epoch.saturating_add(1);
+                    }
                 }
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => break,
+        };
+
+        let Some(live_client) = client_weak.upgrade() else {
+            break;
         };
 
         let event = match notification {
@@ -702,8 +781,13 @@ async fn run_notification_forwarder(
             McpServerNotification::ResourcesListChanged { revision } => {
                 let mut guard = state.lock().await;
                 if let Some(entry) = guard.servers.get_mut(&server_id) {
-                    entry.resources = None;
-                    entry.templates = None;
+                    if Arc::ptr_eq(&entry.client, &live_client) {
+                        entry.resources = None;
+                        entry.templates = None;
+                        entry.resources_cached_revision = None;
+                        entry.resources_invalidation_epoch =
+                            entry.resources_invalidation_epoch.saturating_add(1);
+                    }
                 }
                 McpManagerEvent::ResourcesListChanged {
                     server_id: server_id.clone(),
@@ -713,10 +797,10 @@ async fn run_notification_forwarder(
             McpServerNotification::ResourceUpdated { uri } => {
                 let subscribed = {
                     let guard = state.lock().await;
-                    guard
-                        .servers
-                        .get(&server_id)
-                        .is_some_and(|entry| entry.subscribed_uris.contains(&uri))
+                    guard.servers.get(&server_id).is_some_and(|entry| {
+                        Arc::ptr_eq(&entry.client, &live_client)
+                            && entry.subscribed_uris.contains(&uri)
+                    })
                 };
                 McpManagerEvent::ResourceUpdated {
                     server_id: server_id.clone(),
@@ -727,7 +811,12 @@ async fn run_notification_forwarder(
             McpServerNotification::PromptsListChanged { revision } => {
                 let mut guard = state.lock().await;
                 if let Some(entry) = guard.servers.get_mut(&server_id) {
-                    entry.prompts = None;
+                    if Arc::ptr_eq(&entry.client, &live_client) {
+                        entry.prompts = None;
+                        entry.prompts_cached_revision = None;
+                        entry.prompts_invalidation_epoch =
+                            entry.prompts_invalidation_epoch.saturating_add(1);
+                    }
                 }
                 McpManagerEvent::PromptsListChanged {
                     server_id: server_id.clone(),

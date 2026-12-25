@@ -120,9 +120,9 @@ pub fn is_bare_mcp_catalog_uri(raw: &str) -> bool {
 /// control characters, Unicode bidi controls, userinfo injection, or dangerous nested schemes.
 pub fn normalize_resource_uri(raw_uri: &str) -> Result<String, McpError> {
     validate_raw_uri_surface("MCP resource URI", raw_uri)?;
-    validate_percent_escapes_and_scan(raw_uri)?;
 
-    // Split optional `#fragment` and `?query` from the base path/URI portion.
+    // Split optional `#fragment` and `?query` on raw literal delimiters before percent-decoding
+    // so encoded `%23`/`%3f` inside the base component can never truncate traversal scanning.
     let (without_fragment, fragment) = match raw_uri.split_once('#') {
         Some((before, frag)) => (before, Some(frag)),
         None => (raw_uri, None),
@@ -136,6 +136,14 @@ pub fn normalize_resource_uri(raw_uri: &str) -> Result<String, McpError> {
         return Err(McpError::InvalidDescriptor(
             "MCP resource URI must have a non-empty path or target".to_owned(),
         ));
+    }
+
+    validate_percent_escapes_and_scan(base, true)?;
+    if let Some(qry) = query {
+        validate_percent_escapes_and_scan(qry, false)?;
+    }
+    if let Some(frag) = fragment {
+        validate_percent_escapes_and_scan(frag, false)?;
     }
 
     let normalized_base = if let Some((scheme, rest)) = split_rfc3986_scheme(base) {
@@ -330,8 +338,8 @@ fn validate_raw_uri_surface(field: &str, raw: &str) -> Result<(), McpError> {
     Ok(())
 }
 
-fn validate_percent_escapes_and_scan(raw: &str) -> Result<(), McpError> {
-    // Pass 0: validate well-formed `%XX` syntax on the raw string.
+fn validate_percent_escapes_and_scan(raw: &str, scan_base_hazards: bool) -> Result<(), McpError> {
+    // Pass 0: validate well-formed `%XX` syntax on the raw component.
     validate_percent_syntax(raw)?;
 
     let mut current = raw.to_owned();
@@ -358,7 +366,9 @@ fn validate_percent_escapes_and_scan(raw: &str) -> Result<(), McpError> {
                 "MCP resource URI contains percent-encoded bidi control characters".to_owned(),
             ));
         }
-        reject_decoded_traversal(&decoded)?;
+        if scan_base_hazards {
+            reject_decoded_base_hazards(&decoded)?;
+        }
         current = decoded;
     }
 
@@ -431,24 +441,80 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn reject_decoded_traversal(decoded: &str) -> Result<(), McpError> {
-    let without_frag = decoded.split_once('#').map_or(decoded, |(head, _)| head);
-    let path_part = without_frag
-        .split_once('?')
-        .map_or(without_frag, |(head, _)| head);
-
-    let inspect = if let Some((_, rest)) = split_rfc3986_scheme(path_part) {
-        rest.strip_prefix("//").unwrap_or(rest)
+fn reject_decoded_base_hazards(decoded: &str) -> Result<(), McpError> {
+    // Never truncate `decoded` on `#` or `?` here: raw literal query/fragment components were
+    // already split before decoding, so any `#` or `?` present now came from percent-encoding
+    // inside the base path/authority and must not hide subsequent path segments.
+    let inspect = if let Some((scheme, rest)) = split_rfc3986_scheme(decoded) {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if matches!(lower_scheme.as_str(), "javascript" | "vbscript" | "data") {
+            return Err(McpError::InvalidDescriptor(format!(
+                "forbidden nested URI scheme `{lower_scheme}:` in MCP resource URI"
+            )));
+        }
+        if let Some(after_slashes) = rest.strip_prefix("//") {
+            let (authority, path_tail) = match after_slashes.split_once('/') {
+                Some((auth, tail)) => (auth, Some(tail)),
+                None => (after_slashes, None),
+            };
+            validate_nested_authority(authority, &lower_scheme)?;
+            path_tail.unwrap_or_default()
+        } else {
+            rest
+        }
     } else {
-        path_part
+        decoded
     };
 
     for segment in inspect.split('/') {
-        if segment == ".." {
+        let head = segment.split(['#', '?']).next().unwrap_or(segment);
+        if segment == ".." || head == ".." {
             return Err(McpError::InvalidDescriptor(
                 "MCP resource URI must not contain path traversal (`..`)".to_owned(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_nested_authority(authority: &str, lower_scheme: &str) -> Result<(), McpError> {
+    if authority.contains('@') {
+        return Err(McpError::InvalidDescriptor(
+            "nested MCP resource URI must not contain userinfo (`@`)".to_owned(),
+        ));
+    }
+    let auth_head = authority.split(['#', '?']).next().unwrap_or(authority);
+    if authority == "." || authority == ".." || auth_head == "." || auth_head == ".." {
+        return Err(McpError::InvalidDescriptor(
+            "nested MCP resource URI authority must not be a dot segment".to_owned(),
+        ));
+    }
+    if (authority.is_empty() || auth_head.is_empty()) && lower_scheme != "file" {
+        return Err(McpError::InvalidDescriptor(format!(
+            "nested MCP resource URI `{lower_scheme}://` requires a non-empty authority"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nested_authority_with_decoding(
+    raw_authority: &str,
+    lower_scheme: &str,
+) -> Result<(), McpError> {
+    validate_nested_authority(raw_authority, lower_scheme)?;
+    let mut current = raw_authority.to_owned();
+    for _ in 0..MAX_DECODE_SCAN_PASSES {
+        let decoded = percent_decode_strict(&current)?;
+        if decoded == current {
+            break;
+        }
+        if decoded.contains('/') {
+            return Err(McpError::InvalidDescriptor(
+                "nested MCP resource URI authority must not contain percent-encoded `/`".to_owned(),
+            ));
+        }
+        validate_nested_authority(&decoded, lower_scheme)?;
+        current = decoded;
     }
     Ok(())
 }
@@ -487,21 +553,7 @@ fn normalize_nested_scheme_uri(scheme: &str, rest: &str) -> Result<String, McpEr
             Some((auth, path_tail)) => (auth, Some(path_tail)),
             None => (after_slashes, None),
         };
-        if authority.contains('@') {
-            return Err(McpError::InvalidDescriptor(
-                "nested MCP resource URI must not contain userinfo (`@`)".to_owned(),
-            ));
-        }
-        if authority == "." || authority == ".." {
-            return Err(McpError::InvalidDescriptor(
-                "nested MCP resource URI authority must not be a dot segment".to_owned(),
-            ));
-        }
-        if authority.is_empty() && lower_scheme != "file" {
-            return Err(McpError::InvalidDescriptor(format!(
-                "nested MCP resource URI `{lower_scheme}://` requires a non-empty authority"
-            )));
-        }
+        validate_nested_authority_with_decoding(authority, &lower_scheme)?;
 
         let Some(path_tail) = raw_path else {
             if authority.is_empty() {
@@ -715,5 +767,82 @@ mod tests {
         // Multi-layer percent-encoded traversal in template variables also fails closed!
         let deep_evil_vars = BTreeMap::from([("id".to_owned(), "%25252e%25252e".to_owned())]);
         assert!(expand_uri_template("docs://api/users/{id}", &deep_evil_vars).is_err());
+    }
+
+    #[test]
+    fn mcp_uri_rejects_encoded_delimiter_traversal_decoded_authority_and_query_hazards() {
+        let bypasses = [
+            // Percent-encoded `#` (`%23`) and `?` (`%3f`) must never truncate base traversal scans.
+            "mcp://docs/a%23/%2e%2e/etc/passwd",
+            "mcp://docs/a%3f/%2e%2e/etc/passwd",
+            "mcp://files/file:///workspace/a%23/%2e%2e/%2e%2e/etc/shadow",
+            "mcp://files/file:///workspace/a%2523/%252e%252e/etc/shadow",
+            "mcp://docs/a/%2e%2e%23frag",
+            "mcp://docs/a/%2e%2e%3fq=1",
+            // Encoded `@` userinfo and dot-segment authorities in nested scheme URIs.
+            "mcp://docs/https://user%40evil.example/path",
+            "mcp://docs/https://user%2540evil.example/path",
+            "mcp://docs/https://%2e/path",
+            "mcp://docs/https://%252e/path",
+            "mcp://docs/https://%2e%2e/path",
+            "mcp://docs/https://..%23host/path",
+            "mcp://docs/https://%2f/path",
+            "mcp://docs/https://evil.example%2f%40good.example/path",
+            "mcp://docs/https://%2e%2fhost/path",
+            "mcp://docs/https:%2f%2fuser@evil.example/path",
+            "mcp://docs/javascript%3aalert(1)",
+            // Raw query/fragment components scanned separately for controls, backslash, bidi, and depth.
+            "mcp://docs/safe/path?q=foo%00bar",
+            "mcp://docs/safe/path?q=foo%0d%0abar",
+            "mcp://docs/safe/path?q=foo%5cbar",
+            "mcp://docs/safe/path?q=foo%e2%80%ae",
+            "mcp://docs/safe/path?q=%25252500",
+            "mcp://docs/safe/path#frag%00",
+            "mcp://docs/safe/path#frag%5c",
+            "mcp://docs/safe/path#frag%e2%80%ae",
+            "mcp://docs/safe/path#frag%2525252e",
+        ];
+
+        for raw in bypasses {
+            let err = McpResourceUri::parse(raw)
+                .expect_err(&format!("URI `{raw}` must be rejected fail-closed"));
+            assert!(
+                matches!(err, McpError::InvalidDescriptor(_)),
+                "URI `{raw}` returned unexpected error: {err:?}"
+            );
+        }
+
+        // Template expansion with encoded `#`/`?` preceding an encoded traversal segment must fail.
+        let hash_traversal = BTreeMap::from([
+            ("a".to_owned(), "x#".to_owned()),
+            ("b".to_owned(), "%2e%2e".to_owned()),
+        ]);
+        assert!(expand_uri_template("docs://api/{a}/{b}", &hash_traversal).is_err());
+
+        let query_traversal = BTreeMap::from([
+            ("a".to_owned(), "x?".to_owned()),
+            ("b".to_owned(), "%2e%2e".to_owned()),
+        ]);
+        assert!(expand_uri_template("docs://api/{a}/{b}", &query_traversal).is_err());
+
+        // Benign encoded `#`, template expansion, and dot-range query parameters remain accepted.
+        let benign_hash = McpResourceUri::parse("mcp://docs/a%23b/readme.md").unwrap();
+        assert_eq!(benign_hash.resource_uri(), "a%23b/readme.md");
+
+        let benign_query =
+            McpResourceUri::parse("mcp://docs/notes/readme.md?range=a..b#section").unwrap();
+        assert_eq!(
+            benign_query.resource_uri(),
+            "notes/readme.md?range=a..b#section"
+        );
+
+        let benign_vars = BTreeMap::from([
+            ("a".to_owned(), "x#".to_owned()),
+            ("b".to_owned(), "guide".to_owned()),
+        ]);
+        assert_eq!(
+            expand_uri_template("docs://api/{a}/{b}", &benign_vars).unwrap(),
+            "docs://api/x%23/guide"
+        );
     }
 }
