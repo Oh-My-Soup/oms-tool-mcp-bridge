@@ -287,6 +287,7 @@ impl StdioMcpClient {
                     | McpError::DelegationDenied { .. }),
                 ) => return Err(err),
                 Err(err) => {
+                    self.check_not_killed()?;
                     last_error = err;
                 }
             }

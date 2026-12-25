@@ -158,9 +158,10 @@ fn validate_raw_server(
             "stdio" => "stdio",
             "http" | "streamable-http" | "streamable_http" => "http",
             "sse" => "sse",
-            other => {
+            // The value is not repeated: a secret can stand in the wrong field.
+            _ => {
                 return Err(McpError::InvalidDescriptor(format!(
-                    "MCP server `{name}` has unsupported transport type `{other}`"
+                    "MCP server `{name}` has an unsupported transport type, use `stdio`, `http` or `sse`"
                 )));
             }
         },
@@ -338,8 +339,9 @@ pub(super) fn validate_http_url(server: &str, raw_url: &str) -> Result<(), McpEr
     })?;
     match parsed.scheme() {
         "http" | "https" => Ok(()),
-        other => Err(McpError::InvalidDescriptor(format!(
-            "MCP server `{server}` URL must use http or https scheme, got `{other}`"
+        // The scheme is not repeated: a secret like `key:tail` parses as a URL with the scheme `key`.
+        _ => Err(McpError::InvalidDescriptor(format!(
+            "MCP server `{server}` URL must use http or https scheme"
         ))),
     }
 }

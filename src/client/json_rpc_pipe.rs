@@ -191,7 +191,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> JsonRpcPipe<W, R> {
                 Some(answered) if answered < id => {}
                 _ => {
                     return Err(PipeRequestError::AfterSend(McpError::Protocol(format!(
-                        "mismatched JSON-RPC response id: expected {id}, got {message_id}"
+                        "mismatched JSON-RPC response id: expected {id}"
                     ))));
                 }
             }

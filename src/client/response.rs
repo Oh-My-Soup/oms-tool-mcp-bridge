@@ -11,15 +11,20 @@ use oms_contracts::{
 use oms_provider_support::media::{
     EncodedImageBlock, MAX_INLINE_IMAGE_BYTES, validate_image_media_type,
 };
+use oms_sdk::sanitize_terminal_text;
 use serde_json::Value;
 
-use super::protocol::{
-    MCP_PROTOCOL_VERSION, McpCallResult, McpMediaPayload, McpServerInfo, McpToolInfo,
+use super::{
+    notifications::truncate_utf8,
+    protocol::{MCP_PROTOCOL_VERSION, McpCallResult, McpMediaPayload, McpServerInfo, McpToolInfo},
 };
 use crate::error::McpError;
 
 /// A server that keeps naming a next page would otherwise be asked without end (`CS-37`).
 const MAX_TOOL_PAGES: usize = 100;
+
+/// Maximum size of an error message of the server (`CS-37`).
+const MAX_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
 
 /// Maximum formatted JSON size appended to text content for `structuredContent` (`CS-37`).
 const MAX_STRUCTURED_TEXT_BYTES: usize = 256 * 1024;
@@ -35,8 +40,8 @@ pub(super) fn extract_jsonrpc_result(msg: &Value) -> Result<Value, McpError> {
         let message = err
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("unknown JSON-RPC error")
-            .to_owned();
+            .unwrap_or("unknown JSON-RPC error");
+        let message = truncate_utf8(&sanitize_terminal_text(message), MAX_ERROR_MESSAGE_BYTES);
         let data = err.get("data").cloned();
         return Err(McpError::JsonRpc {
             code,
@@ -77,8 +82,11 @@ fn parse_tool_list(result: &Value) -> Result<Vec<McpToolInfo>, McpError> {
     let tools_val = result.get("tools").ok_or_else(|| {
         McpError::Protocol("MCP tools/list result missing `tools` array".to_owned())
     })?;
-    serde_json::from_value(tools_val.clone())
-        .map_err(|error| McpError::Protocol(format!("invalid MCP tools/list entry: {error}")))
+    // The error repeats the rejected value, which the server controls.
+    serde_json::from_value(tools_val.clone()).map_err(|error| {
+        let reason = sanitize_label(&error.to_string());
+        McpError::Protocol(format!("invalid MCP tools/list entry: {reason}"))
+    })
 }
 
 /// All tools of a server that may answer `tools/list` in pages. `request` sends one such request.
@@ -726,6 +734,22 @@ mod tests {
             "SVG must not be emitted as inline ImageRef: {:?}",
             parsed.content
         );
+    }
+
+    #[test]
+    fn errors_of_the_server_are_sanitized_and_bounded() {
+        let hostile = format!("\u{1b}[31mbad{}", "x".repeat(100_000));
+        let remote = extract_jsonrpc_result(&json!({
+            "jsonrpc": "2.0",
+            "error": { "code": 1, "message": hostile }
+        }))
+        .unwrap_err();
+        let schema = parse_tool_list(&json!({ "tools": hostile })).unwrap_err();
+        for text in [remote.to_string(), schema.to_string()] {
+            assert!(text.contains("bad"), "{text}");
+            assert!(text.len() < 5_000, "{} bytes", text.len());
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+        }
     }
 
     #[test]

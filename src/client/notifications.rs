@@ -126,7 +126,7 @@ pub(super) fn to_tool_progress_fields(
     (formatted, None, None)
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }

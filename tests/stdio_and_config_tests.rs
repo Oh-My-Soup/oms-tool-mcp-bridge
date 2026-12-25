@@ -26,7 +26,8 @@ use oms_sdk::{
 use oms_tool_mcp_bridge::{
     MAX_MCP_SERVERS, McpAuthorizedRoot, McpBridgedCatalog, McpClientConfig, McpConfigScope,
     McpDiscoveryOptions, McpError, McpReconnectPolicy, McpServerPrincipal, McpTransportClient,
-    StdioMcpClient, discover_mcp_configs, discover_mcp_configs_with_options, parse_mcp_config_str,
+    McpTransportConfig, StdioMcpClient, discover_mcp_configs, discover_mcp_configs_with_options,
+    parse_mcp_config_str,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -1032,6 +1033,36 @@ fn schema_errors_do_not_repeat_the_config() {
         .to_string();
         assert!(error.contains("mcp.json"), "{error}");
         assert!(!error.contains("SECRET"), "{error}");
+    }
+}
+
+#[test]
+fn a_secret_in_place_of_a_url_or_type_is_not_repeated() {
+    let parse = |server: Value| {
+        parse_mcp_config_str(
+            &json!({ "mcpServers": { "api": server } }).to_string(),
+            McpConfigScope::User,
+            Path::new("mcp.json"),
+        )
+    };
+    let config = parse(json!({ "type": "sse", "url": "${TOKEN}" })).unwrap();
+    let unresolved = &config.servers["api"];
+    for error in [
+        parse(json!({ "type": "secret-key", "url": "https://a.test" })).unwrap_err(),
+        unresolved
+            .resolve_env_refs(|_| Some("secret-key:tail".to_owned()))
+            .unwrap_err(),
+    ] {
+        assert!(!error.to_string().contains("secret-key"), "{error}");
+    }
+
+    for url in ["secret-key:tail", "secret-key://tail"] {
+        let transport = McpTransportConfig::LegacySse {
+            url: url.to_owned(),
+            headers: std::collections::BTreeMap::new(),
+        };
+        let shown = format!("{transport:?}");
+        assert!(!shown.contains("secret-key"), "{shown}");
     }
 }
 

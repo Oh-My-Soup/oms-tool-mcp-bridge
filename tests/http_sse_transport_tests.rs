@@ -422,6 +422,14 @@ async fn streamable_http_handles_chunked_sse_progress_roots_and_stale_session_re
         "expected progress update without byte counters, got {progress_updates:?}"
     );
 
+    // The reply is sent in the background and can arrive after the result.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while broker.seen_server_replies.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the reply arrives");
     let replies = broker.seen_server_replies.lock().unwrap().clone();
     assert_eq!(replies.len(), 1);
     assert_eq!(
@@ -2161,6 +2169,8 @@ struct PingingBroker {
     replies: mpsc::UnboundedSender<Option<String>>,
     reply_received: tokio::sync::Notify,
     is_reply_stuck: AtomicBool,
+    /// Revoked before the acknowledgement of a call is lost.
+    revoked_meanwhile: Mutex<Option<Arc<McpServerPrincipal>>>,
 }
 
 impl PingingBroker {
@@ -2171,6 +2181,7 @@ impl PingingBroker {
             replies,
             reply_received: tokio::sync::Notify::new(),
             is_reply_stuck: AtomicBool::new(false),
+            revoked_meanwhile: Mutex::new(None),
         });
         (broker, received)
     }
@@ -2227,6 +2238,22 @@ impl HttpCredentialBroker for PingingBroker {
                 self.send(answer).await;
                 self.ping().await;
                 self.reply_received.notified().await;
+                if message["params"]["name"] == "refused_session" {
+                    return Ok(HttpBrokerResponse {
+                        status: 202,
+                        headers: BTreeMap::from([(
+                            "Mcp-Session-Id".to_owned(),
+                            "not valid".to_owned(),
+                        )]),
+                        body: Vec::new(),
+                        final_url: req.url,
+                        redirect_count: 0,
+                    });
+                }
+                let revoked = self.revoked_meanwhile.lock().unwrap().take();
+                if let Some(principal) = revoked {
+                    principal.revoke_parent().await.unwrap();
+                }
                 return Err(SdkError::TimedOut(
                     "the acknowledgement was lost".to_owned(),
                 ));
@@ -2236,10 +2263,10 @@ impl HttpCredentialBroker for PingingBroker {
                 self.replies
                     .send(req.headers.get("mcp-session-id").cloned())
                     .unwrap();
-                self.reply_received.notify_one();
                 if self.is_reply_stuck.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
                 }
+                self.reply_received.notify_one();
             }
         }
         Ok(HttpBrokerResponse {
@@ -2271,6 +2298,16 @@ impl HttpCredentialBroker for PingingBroker {
                 self.ping().await;
                 self.initialize(&message["id"]).await;
             }
+            if message["method"] == "tools/call" {
+                self.is_reply_stuck.store(true, Ordering::SeqCst);
+                self.ping().await;
+                self.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": { "content": [] }
+                }))
+                .await;
+            }
         }
         Ok(HttpBrokerStreamResponse {
             status: 200,
@@ -2283,9 +2320,9 @@ impl HttpCredentialBroker for PingingBroker {
 }
 
 #[tokio::test]
-async fn a_reply_during_initialize_uses_the_new_session() {
+async fn streamable_http_replies_use_their_session_and_do_not_block_answers() {
     let (broker, mut replies) = PingingBroker::new();
-    StreamableHttpMcpClient::connect(
+    let client = StreamableHttpMcpClient::connect(
         make_http_principal("ping-http", SessionId::new(96), "domain-ping-http", false),
         "https://mcp.example.test/rpc",
         broker,
@@ -2293,7 +2330,7 @@ async fn a_reply_during_initialize_uses_the_new_session() {
         None,
         None,
         HttpBrokerEpochs::default(),
-        McpClientConfig::default(),
+        McpClientConfig::default().with_request_timeout(Duration::from_secs(3)),
     )
     .await
     .expect("connect");
@@ -2301,15 +2338,20 @@ async fn a_reply_during_initialize_uses_the_new_session() {
         replies.recv().await.unwrap().as_deref(),
         Some("session-new")
     );
+
+    // The reply to the ping before this answer never gets through.
+    let result = client.call_tool("answer_behind_ping", json!({})).await;
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[tokio::test]
 async fn legacy_sse_answers_survive_slow_replies_and_lost_acknowledgements() {
     let (broker, _replies) = PingingBroker::new();
+    let principal = make_http_principal("ping-sse", SessionId::new(97), "domain-ping-sse", false);
     let client = LegacySseMcpClient::connect(
-        make_http_principal("ping-sse", SessionId::new(97), "domain-ping-sse", false),
+        Arc::clone(&principal),
         "https://mcp.example.test/sse",
-        broker,
+        broker.clone(),
         None,
         None,
         None,
@@ -2321,8 +2363,19 @@ async fn legacy_sse_answers_survive_slow_replies_and_lost_acknowledgements() {
     .await
     .expect("connect");
 
+    let refused = client.call_tool("refused_session", json!({})).await;
+    assert!(matches!(refused, Err(McpError::Protocol(_))), "{refused:?}");
+
     for tool in ["lost_acknowledgement", "answer_behind_ping"] {
         let result = client.call_tool(tool, json!({})).await;
         assert!(result.is_ok(), "{tool}: {result:?}");
     }
+
+    broker.is_reply_stuck.store(false, Ordering::SeqCst);
+    *broker.revoked_meanwhile.lock().unwrap() = Some(principal);
+    let revoked = client.call_tool("lost_acknowledgement", json!({})).await;
+    assert!(
+        matches!(revoked, Err(McpError::Revoked { .. })),
+        "{revoked:?}"
+    );
 }

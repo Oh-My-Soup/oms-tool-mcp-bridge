@@ -291,10 +291,9 @@ pub(super) fn resolve_same_origin_endpoint(
     let base = Url::parse(base_sse_url)
         .map_err(|err| McpError::InvalidDescriptor(format!("invalid MCP SSE URL: {err}")))?;
     if !matches!(base.scheme(), "http" | "https") {
-        return Err(McpError::InvalidDescriptor(format!(
-            "MCP SSE URL must use http or https scheme, got `{}`",
-            base.scheme()
-        )));
+        return Err(McpError::InvalidDescriptor(
+            "MCP SSE URL must use http or https scheme".to_owned(),
+        ));
     }
 
     let trimmed = raw_endpoint.trim();
