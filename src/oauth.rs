@@ -6,6 +6,7 @@
 mod credentials;
 mod dcr;
 mod discovery;
+mod pinned_http;
 mod pkce;
 mod reauth;
 mod token_exchange;
@@ -40,8 +41,12 @@ pub use self::{
         McpOAuthReauthCoordinator, OAuthClock, OAuthConsentHandler, StepUpReauthOutcome,
         StepUpReauthPlan, SystemOAuthClock, detect_step_up_reauth, merge_oauth_scopes,
     },
+    token_exchange::{OAuthRevocationRequest, revoke_oauth_token},
     url_guard::{
-        MAX_OAUTH_URL_BYTES, OAuthUrlPolicy, normalize_issuer_url, validate_oauth_redirect_uri,
-        validate_oauth_url, verify_response_redirect_safety,
+        DEFAULT_OAUTH_DNS_TIMEOUT, HARD_MAX_OAUTH_DNS_TIMEOUT, MAX_OAUTH_RESOLVED_ADDRS,
+        MAX_OAUTH_URL_BYTES, OAuthDnsResolver, OAuthUrlPolicy, StaticOAuthDnsResolver,
+        TokioOAuthDnsResolver, ValidatedOAuthEndpoint, normalize_issuer_url,
+        validate_and_resolve_oauth_url, validate_oauth_redirect_uri, validate_oauth_url,
+        verify_response_redirect_safety,
     },
 };

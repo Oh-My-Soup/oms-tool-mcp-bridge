@@ -7,8 +7,9 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt::Write as _,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -29,12 +30,13 @@ use oms_tool_mcp_bridge::{
     InMemoryOAuthSecretStore, McpClientConfig, McpError, McpOAuthCoordinatorConfig,
     McpOAuthLoginFlow, McpOAuthReauthCoordinator, McpServerPrincipal, McpTransportClient,
     OAuthAuthorizationPrompt, OAuthCallbackCode, OAuthClock, OAuthConsentHandler,
-    OAuthDiscoveryOptions, OAuthLoginConfig, OAuthLoginState, OAuthSecretBrokerStore,
-    OAuthUrlPolicy, PkcePair, RedactedSecret, StepUpReauthOutcome, StreamableHttpMcpClient,
-    discover_oauth_metadata, extract_insufficient_scope, extract_tool_result_www_authenticate,
-    oauth_access_token_handle, oauth_client_secret_handle, oauth_refresh_token_handle,
-    parse_oauth_callback_url, refresh_oauth_token_handle, register_dynamic_client,
-    validate_oauth_url,
+    OAuthDiscoveryOptions, OAuthDnsResolver, OAuthLoginConfig, OAuthLoginState,
+    OAuthRevocationRequest, OAuthSecretBrokerStore, OAuthUrlPolicy, PkcePair, RedactedSecret,
+    StaticOAuthDnsResolver, StepUpReauthOutcome, StreamableHttpMcpClient, discover_oauth_metadata,
+    extract_insufficient_scope, extract_tool_result_www_authenticate, oauth_access_token_handle,
+    oauth_client_secret_handle, oauth_refresh_token_handle, parse_oauth_callback_url,
+    refresh_oauth_token_handle, register_dynamic_client, revoke_oauth_token,
+    validate_and_resolve_oauth_url, validate_oauth_url,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -211,18 +213,15 @@ impl LocalTcpBroker {
     fn new(secret_store: Arc<InMemoryOAuthSecretStore>) -> Self {
         Self { secret_store }
     }
-}
 
-#[async_trait]
-impl HttpCredentialBroker for LocalTcpBroker {
-    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
-        let parsed = Url::parse(&req.url)
-            .map_err(|err| SdkError::InvalidArgument(format!("bad url: {err}")))?;
+    async fn execute_over_stream(
+        &self,
+        req: HttpBrokerRequest,
+        parsed: &Url,
+        mut stream: TcpStream,
+    ) -> Result<HttpBrokerResponse, SdkError> {
         let host = parsed.host_str().unwrap_or("127.0.0.1");
         let port = parsed.port_or_known_default().unwrap_or(80);
-        let mut stream = TcpStream::connect((host, port))
-            .await
-            .map_err(|err| SdkError::Internal(format!("connect failed: {err}")))?;
 
         let mut path_and_query = parsed.path().to_owned();
         if let Some(qry) = parsed.query() {
@@ -314,6 +313,39 @@ impl HttpCredentialBroker for LocalTcpBroker {
             final_url: req.url,
             redirect_count: 0,
         })
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for LocalTcpBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let parsed = Url::parse(&req.url)
+            .map_err(|err| SdkError::InvalidArgument(format!("bad url: {err}")))?;
+        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let stream = TcpStream::connect((host, port))
+            .await
+            .map_err(|err| SdkError::Internal(format!("connect failed: {err}")))?;
+        self.execute_over_stream(req, &parsed, stream).await
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        if pinned_addrs.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "execute_http_pinned requires at least one pinned socket address".to_owned(),
+            ));
+        }
+        let parsed = Url::parse(&req.url)
+            .map_err(|err| SdkError::InvalidArgument(format!("bad url: {err}")))?;
+        // Connect strictly to the pre-validated pinned socket address(es); never re-resolve DNS.
+        let stream = TcpStream::connect(pinned_addrs)
+            .await
+            .map_err(|err| SdkError::Internal(format!("pinned connect failed: {err}")))?;
+        self.execute_over_stream(req, &parsed, stream).await
     }
 }
 
@@ -3567,4 +3599,1103 @@ async fn empty_scope_insufficient_scope_handles_discovered_empty_scopes_and_coal
             .iter()
             .any(|item| matches!(item, StepUpReauthOutcome::Reused { .. }))
     );
+}
+
+// ============================================================================
+// Tests: DNS Resolution SSRF Pinning, Fail-Closed Broker Pinning & DNS Rebinding
+// ============================================================================
+
+#[derive(Debug)]
+struct SequenceDnsResolver {
+    queues: Mutex<HashMap<String, VecDeque<Vec<IpAddr>>>>,
+    lookups: AtomicUsize,
+}
+
+impl SequenceDnsResolver {
+    fn new(entries: Vec<(&str, Vec<Vec<IpAddr>>)>) -> Self {
+        let mut map = HashMap::new();
+        for (host, steps) in entries {
+            map.insert(
+                host.trim().trim_end_matches('.').to_ascii_lowercase(),
+                VecDeque::from(steps),
+            );
+        }
+        Self {
+            queues: Mutex::new(map),
+            lookups: AtomicUsize::new(0),
+        }
+    }
+
+    fn lookup_count(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl OAuthDnsResolver for SequenceDnsResolver {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, McpError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let mut guard = self.queues.lock().unwrap();
+        let queue = guard.get_mut(&key).ok_or_else(|| {
+            McpError::OAuth(format!("sequence DNS resolver has no record for `{host}`"))
+        })?;
+        let ips = if queue.len() > 1 {
+            queue.pop_front().unwrap()
+        } else {
+            queue.front().cloned().unwrap_or_default()
+        };
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    }
+}
+
+#[derive(Debug)]
+struct EmptyDnsResolver;
+
+#[async_trait]
+impl OAuthDnsResolver for EmptyDnsResolver {
+    async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<SocketAddr>, McpError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Broker that implements ONLY unpinned `execute_http`, inheriting `oms_sdk::HttpCredentialBroker`'s
+/// fail-closed default `execute_http_pinned` returning `SdkError::CapabilityDenied`.
+struct NonPinningBroker {
+    unpinned_calls: AtomicUsize,
+}
+
+impl NonPinningBroker {
+    fn new() -> Self {
+        Self {
+            unpinned_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn unpinned_calls(&self) -> usize {
+        self.unpinned_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for NonPinningBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.unpinned_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: br#"{"access_token":"must-never-be-reached"}"#.to_vec(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+type PinnedHandler =
+    Arc<dyn Fn(&HttpBrokerRequest, &[SocketAddr]) -> HttpBrokerResponse + Send + Sync>;
+
+struct RecordedPinnedCall {
+    method: String,
+    url: String,
+    pinned_addrs: Vec<SocketAddr>,
+}
+
+/// Pinned-only test broker recording every `(method, url, pinned_addrs)` delivered to
+/// `execute_http_pinned` and failing + counting if unpinned `execute_http` is ever invoked.
+struct RecordingPinnedBroker {
+    handler: PinnedHandler,
+    pinned_calls: Mutex<Vec<RecordedPinnedCall>>,
+    unpinned_calls: AtomicUsize,
+}
+
+impl RecordingPinnedBroker {
+    fn new<F>(handler: F) -> Self
+    where
+        F: Fn(&HttpBrokerRequest, &[SocketAddr]) -> HttpBrokerResponse + Send + Sync + 'static,
+    {
+        Self {
+            handler: Arc::new(handler),
+            pinned_calls: Mutex::new(Vec::new()),
+            unpinned_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn pinned_call_count(&self) -> usize {
+        self.pinned_calls.lock().unwrap().len()
+    }
+
+    fn unpinned_call_count(&self) -> usize {
+        self.unpinned_calls.load(Ordering::SeqCst)
+    }
+
+    fn recorded_pinned_addrs(&self) -> Vec<Vec<SocketAddr>> {
+        self.pinned_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.pinned_addrs.clone())
+            .collect()
+    }
+
+    fn recorded_urls(&self) -> Vec<(String, String)> {
+        self.pinned_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| (call.method.clone(), call.url.clone()))
+            .collect()
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for RecordingPinnedBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.unpinned_calls.fetch_add(1, Ordering::SeqCst);
+        Err(SdkError::CapabilityDenied(
+            "OAuth requests must never call unpinned execute_http".to_owned(),
+        ))
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        if pinned_addrs.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "pinned_addrs must not be empty".to_owned(),
+            ));
+        }
+        self.pinned_calls.lock().unwrap().push(RecordedPinnedCall {
+            method: req.method.clone(),
+            url: req.url.clone(),
+            pinned_addrs: pinned_addrs.to_vec(),
+        });
+        Ok((self.handler)(&req, pinned_addrs))
+    }
+}
+
+fn json_broker_response(status: u16, url: &str, body: &Value) -> HttpBrokerResponse {
+    HttpBrokerResponse {
+        status,
+        headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+        body: serde_json::to_vec(body).unwrap(),
+        final_url: url.to_owned(),
+        redirect_count: 0,
+    }
+}
+
+#[tokio::test]
+async fn oauth_endpoints_refuse_hostname_resolving_directly_to_private_loopback_or_metadata_ips() {
+    let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let forbidden_cases: Vec<(&str, Vec<IpAddr>)> = vec![
+        ("rfc1918-10", vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]),
+        (
+            "rfc1918-172",
+            vec![IpAddr::V4(Ipv4Addr::new(172, 16, 0, 9))],
+        ),
+        (
+            "rfc1918-192",
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))],
+        ),
+        ("loopback-v4", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        ("loopback-v6", vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]),
+        (
+            "imds-v4",
+            vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+        ),
+        (
+            "link-local-v6",
+            vec![IpAddr::V6("fe80::1".parse().unwrap())],
+        ),
+        ("cgnat", vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))]),
+        (
+            "alibaba-meta",
+            vec![IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))],
+        ),
+        (
+            "aws-imds-v6-ula",
+            vec![IpAddr::V6("fd00:ec2::254".parse().unwrap())],
+        ),
+        (
+            "ipv4-mapped-imds",
+            vec![IpAddr::V6("::ffff:169.254.169.254".parse().unwrap())],
+        ),
+        (
+            "ipv4-mapped-loopback",
+            vec![IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())],
+        ),
+        (
+            "dual-record-smuggling",
+            vec![public_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))],
+        ),
+    ];
+
+    for (label, resolved_ips) in forbidden_cases {
+        let resolver =
+            Arc::new(StaticOAuthDnsResolver::new().with_record("auth.example.com", resolved_ips));
+        let policy = OAuthUrlPolicy::strict().with_dns_resolver(Arc::clone(&resolver) as _);
+        let broker = RecordingPinnedBroker::new(|req, _| {
+            json_broker_response(200, &req.url, &json!({ "unexpected": true }))
+        });
+        let store = InMemoryOAuthSecretStore::new();
+        let session_id = SessionId::new(101);
+        let auth_domain = AuthorizationDomain::new("domain-ssrf-direct").unwrap();
+        let access_handle =
+            oauth_access_token_handle(session_id, &auth_domain, "ssrf-srv").unwrap();
+        let refresh_handle =
+            oauth_refresh_token_handle(session_id, &auth_domain, "ssrf-srv").unwrap();
+        store
+            .put_secret(
+                &access_handle,
+                RedactedSecret::new("access-secret-direct-ssrf").unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .put_secret(
+                &refresh_handle,
+                RedactedSecret::new("refresh-secret-direct-ssrf").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 1. OAuth Discovery (RFC 9728 + RFC 8414) must refuse before any HTTP call.
+        let disc_opts = OAuthDiscoveryOptions {
+            url_policy: policy.clone(),
+            ..OAuthDiscoveryOptions::default()
+        };
+        let disc_err = discover_oauth_metadata(
+            &broker,
+            "https://auth.example.com/mcp",
+            HttpBrokerEpochs::default(),
+            &disc_opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(disc_err, McpError::OAuth(_)),
+            "discovery ({label}) must fail with McpError::OAuth, got {disc_err:?}"
+        );
+
+        // 2. Dynamic Client Registration (RFC 7591) must refuse before any HTTP call.
+        let dcr_req = DynamicClientRegistrationRequest::native_pkce(
+            "oms-ssrf-test",
+            "http://127.0.0.1:4601/callback",
+            &["mcp:read".to_owned()],
+        )
+        .unwrap();
+        let dcr_err = register_dynamic_client(
+            &broker,
+            "https://auth.example.com/register",
+            &dcr_req,
+            HttpBrokerEpochs::default(),
+            &policy,
+            DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(dcr_err, McpError::OAuth(_)),
+            "DCR ({label}) must fail with McpError::OAuth, got {dcr_err:?}"
+        );
+
+        // 3. Authorization-code token exchange must refuse before any HTTP call.
+        let mut login_cfg = OAuthLoginConfig::new(
+            "https://auth.example.com/authorize",
+            "https://auth.example.com/token",
+            "http://127.0.0.1:4601/callback",
+        );
+        login_cfg.client_id = Some("cid-ssrf".to_owned());
+        login_cfg.url_policy = policy.clone();
+        let mut flow =
+            McpOAuthLoginFlow::new("ssrf-srv", session_id, auth_domain.clone(), login_cfg).unwrap();
+        let prompt = flow
+            .begin(&broker, &store, HttpBrokerEpochs::default(), 1_000)
+            .await
+            .unwrap();
+        let cb = OAuthCallbackCode {
+            code: RedactedSecret::new("auth-code-ssrf-direct").unwrap(),
+            state: prompt.state,
+        };
+        let token_err = flow
+            .complete_callback(&cb, &broker, &store, HttpBrokerEpochs::default(), 2_000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(token_err, McpError::OAuth(_)),
+            "token exchange ({label}) must fail with McpError::OAuth, got {token_err:?}"
+        );
+
+        // 4. Token refresh must refuse before any HTTP call.
+        let token_handle = oms_tool_mcp_bridge::OAuthTokenHandle {
+            access_token_handle: access_handle.clone(),
+            refresh_token_handle: Some(refresh_handle),
+            client_secret_handle: None,
+            client_id: Some("cid-ssrf".to_owned()),
+            issuer: Some("https://auth.example.com".to_owned()),
+            token_endpoint: "https://auth.example.com/token".to_owned(),
+            authorization_endpoint: "https://auth.example.com/authorize".to_owned(),
+            resource: None,
+            resource_is_fallback: false,
+            granted_scopes: vec!["mcp:read".to_owned()],
+            expires_at_unix_ms: 1_500,
+            expires_inferred: false,
+        };
+        let refresh_err = refresh_oauth_token_handle(
+            &token_handle,
+            &broker,
+            &store,
+            HttpBrokerEpochs::default(),
+            &policy,
+            DEFAULT_OAUTH_TOKEN_TIMEOUT,
+            3_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(refresh_err, McpError::OAuth(_)),
+            "token refresh ({label}) must fail with McpError::OAuth, got {refresh_err:?}"
+        );
+
+        // 5. Token revocation (RFC 7009) must refuse before any HTTP call and keep handle intact.
+        let revoke_req = OAuthRevocationRequest {
+            revocation_endpoint: "https://auth.example.com/revoke".to_owned(),
+            token_handle: access_handle.clone(),
+            token_type_hint: Some("access_token".to_owned()),
+            client_id: Some("cid-ssrf".to_owned()),
+            client_secret_handle: None,
+        };
+        let revoke_err = revoke_oauth_token(
+            &revoke_req,
+            &broker,
+            &store,
+            HttpBrokerEpochs::default(),
+            &policy,
+            DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(revoke_err, McpError::OAuth(_)),
+            "revocation ({label}) must fail with McpError::OAuth, got {revoke_err:?}"
+        );
+        assert!(store.get_secret(&access_handle).await.unwrap().is_some());
+
+        assert_eq!(
+            broker.pinned_call_count(),
+            0,
+            "case `{label}` must never invoke broker.execute_http_pinned"
+        );
+        assert_eq!(
+            broker.unpinned_call_count(),
+            0,
+            "case `{label}` must never invoke broker.execute_http"
+        );
+    }
+
+    // Even under `for_loopback_tests()`, a non-localhost domain resolving to 127.0.0.1 is blocked.
+    let loopback_rebind_resolver = Arc::new(
+        StaticOAuthDnsResolver::new()
+            .with_record("rebind.example.com", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    );
+    let loopback_policy =
+        OAuthUrlPolicy::for_loopback_tests().with_dns_resolver(loopback_rebind_resolver);
+    let broker = RecordingPinnedBroker::new(|req, _| {
+        json_broker_response(200, &req.url, &json!({ "unexpected": true }))
+    });
+    let err = discover_oauth_metadata(
+        &broker,
+        "https://rebind.example.com/mcp",
+        HttpBrokerEpochs::default(),
+        &OAuthDiscoveryOptions {
+            url_policy: loopback_policy,
+            ..OAuthDiscoveryOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, McpError::OAuth(_)));
+    assert_eq!(broker.pinned_call_count(), 0);
+    assert_eq!(broker.unpinned_call_count(), 0);
+}
+
+#[tokio::test]
+async fn oauth_fails_closed_when_broker_lacks_pinning_or_dns_returns_empty() {
+    let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let resolver =
+        Arc::new(StaticOAuthDnsResolver::new().with_record("auth.example.com", vec![public_ip]));
+    let policy = OAuthUrlPolicy::strict().with_dns_resolver(resolver);
+    let unpinned_broker = NonPinningBroker::new();
+    let store = InMemoryOAuthSecretStore::new();
+    let session_id = SessionId::new(102);
+    let auth_domain = AuthorizationDomain::new("domain-unpinned-broker").unwrap();
+    let access_handle = oauth_access_token_handle(session_id, &auth_domain, "pin-srv").unwrap();
+    let refresh_handle = oauth_refresh_token_handle(session_id, &auth_domain, "pin-srv").unwrap();
+    store
+        .put_secret(
+            &access_handle,
+            RedactedSecret::new("pin-required-access-token").unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .put_secret(
+            &refresh_handle,
+            RedactedSecret::new("pin-required-refresh-token").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Every OAuth call must fail closed against a broker lacking `execute_http_pinned` and
+    // NEVER fall back to `execute_http`.
+    let disc_err = discover_oauth_metadata(
+        &unpinned_broker,
+        "https://auth.example.com/mcp",
+        HttpBrokerEpochs::default(),
+        &OAuthDiscoveryOptions {
+            url_policy: policy.clone(),
+            ..OAuthDiscoveryOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&disc_err, McpError::OAuth(msg) if msg.contains("execute_http_pinned")),
+        "expected fail-closed pinning error, got {disc_err:?}"
+    );
+
+    let dcr_req = DynamicClientRegistrationRequest::native_pkce(
+        "oms-pin-test",
+        "http://127.0.0.1:4602/callback",
+        &[],
+    )
+    .unwrap();
+    let dcr_err = register_dynamic_client(
+        &unpinned_broker,
+        "https://auth.example.com/register",
+        &dcr_req,
+        HttpBrokerEpochs::default(),
+        &policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&dcr_err, McpError::OAuth(msg) if msg.contains("execute_http_pinned")));
+
+    let mut login_cfg = OAuthLoginConfig::new(
+        "https://auth.example.com/authorize",
+        "https://auth.example.com/token",
+        "http://127.0.0.1:4602/callback",
+    );
+    login_cfg.client_id = Some("cid-pin".to_owned());
+    login_cfg.url_policy = policy.clone();
+    let mut flow =
+        McpOAuthLoginFlow::new("pin-srv", session_id, auth_domain.clone(), login_cfg).unwrap();
+    let prompt = flow
+        .begin(&unpinned_broker, &store, HttpBrokerEpochs::default(), 1_000)
+        .await
+        .unwrap();
+    let cb = OAuthCallbackCode {
+        code: RedactedSecret::new("code-pin-test").unwrap(),
+        state: prompt.state,
+    };
+    let tok_err = flow
+        .complete_callback(
+            &cb,
+            &unpinned_broker,
+            &store,
+            HttpBrokerEpochs::default(),
+            2_000,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(&tok_err, McpError::OAuth(msg) if msg.contains("execute_http_pinned")));
+
+    let handle = oms_tool_mcp_bridge::OAuthTokenHandle {
+        access_token_handle: access_handle.clone(),
+        refresh_token_handle: Some(refresh_handle),
+        client_secret_handle: None,
+        client_id: Some("cid-pin".to_owned()),
+        issuer: Some("https://auth.example.com".to_owned()),
+        token_endpoint: "https://auth.example.com/token".to_owned(),
+        authorization_endpoint: "https://auth.example.com/authorize".to_owned(),
+        resource: None,
+        resource_is_fallback: false,
+        granted_scopes: vec!["mcp:read".to_owned()],
+        expires_at_unix_ms: 1_500,
+        expires_inferred: false,
+    };
+    let refresh_err = refresh_oauth_token_handle(
+        &handle,
+        &unpinned_broker,
+        &store,
+        HttpBrokerEpochs::default(),
+        &policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        3_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&refresh_err, McpError::OAuth(msg) if msg.contains("execute_http_pinned")));
+
+    let revoke_err = revoke_oauth_token(
+        &OAuthRevocationRequest {
+            revocation_endpoint: "https://auth.example.com/revoke".to_owned(),
+            token_handle: access_handle,
+            token_type_hint: Some("access_token".to_owned()),
+            client_id: Some("cid-pin".to_owned()),
+            client_secret_handle: None,
+        },
+        &unpinned_broker,
+        &store,
+        HttpBrokerEpochs::default(),
+        &policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&revoke_err, McpError::OAuth(msg) if msg.contains("execute_http_pinned")));
+    assert_eq!(
+        unpinned_broker.unpinned_calls(),
+        0,
+        "unpinned execute_http must NEVER be invoked as a fallback"
+    );
+
+    // An empty DNS result must fail closed before reaching the broker (so `execute_http_pinned`
+    // is never called with `&[]`).
+    let empty_policy = OAuthUrlPolicy::strict().with_dns_resolver(Arc::new(EmptyDnsResolver));
+    let empty_err = discover_oauth_metadata(
+        &unpinned_broker,
+        "https://auth.example.com/mcp",
+        HttpBrokerEpochs::default(),
+        &OAuthDiscoveryOptions {
+            url_policy: empty_policy,
+            ..OAuthDiscoveryOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&empty_err, McpError::OAuth(msg) if msg.contains("no addresses")));
+    assert_eq!(unpinned_broker.unpinned_calls(), 0);
+}
+
+#[tokio::test]
+async fn dns_rebinding_public_first_private_second_is_blocked_across_discovery_dcr_token_and_revocation()
+ {
+    let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let public_addr = SocketAddr::new(public_ip, 443);
+    let private_imds = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+    let private_rfc1918 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+    let private_loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let private_ula: IpAddr = "fd00:ec2::254".parse().unwrap();
+
+    // ------------------------------------------------------------------------
+    // Case 1: Discovery multi-hop rebinding — RFC 9728 PRM resolves public,
+    // then RFC 8414 AS metadata on the same hostname rebinds to IMDS.
+    // ------------------------------------------------------------------------
+    let disc_resolver = Arc::new(SequenceDnsResolver::new(vec![(
+        "rebind.example.com",
+        vec![vec![public_ip], vec![private_imds]],
+    )]));
+    let disc_policy = OAuthUrlPolicy::strict().with_dns_resolver(Arc::clone(&disc_resolver) as _);
+    let disc_broker = RecordingPinnedBroker::new(|req, _| {
+        if req.url == "https://rebind.example.com/.well-known/oauth-protected-resource/mcp" {
+            json_broker_response(
+                200,
+                &req.url,
+                &json!({
+                    "resource": "https://rebind.example.com/mcp",
+                    "authorization_servers": ["https://rebind.example.com"]
+                }),
+            )
+        } else {
+            json_broker_response(200, &req.url, &json!({ "unexpected": true }))
+        }
+    });
+    let disc_err = discover_oauth_metadata(
+        &disc_broker,
+        "https://rebind.example.com/mcp",
+        HttpBrokerEpochs::default(),
+        &OAuthDiscoveryOptions {
+            url_policy: disc_policy,
+            ..OAuthDiscoveryOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(disc_err, McpError::OAuth(_)),
+        "rebound AS metadata hop must fail closed, got {disc_err:?}"
+    );
+    assert_eq!(disc_resolver.lookup_count(), 2);
+    assert_eq!(disc_broker.pinned_call_count(), 1);
+    assert_eq!(disc_broker.unpinned_call_count(), 0);
+    assert_eq!(disc_broker.recorded_pinned_addrs(), vec![vec![public_addr]]);
+
+    // ------------------------------------------------------------------------
+    // Case 2: Discovery succeeds pinned to public IP, then DCR on the same
+    // hostname rebinds to RFC 1918 private space.
+    // ------------------------------------------------------------------------
+    let dcr_resolver = Arc::new(SequenceDnsResolver::new(vec![(
+        "rebind.example.com",
+        vec![vec![public_ip], vec![public_ip], vec![private_rfc1918]],
+    )]));
+    let dcr_policy = OAuthUrlPolicy::strict().with_dns_resolver(Arc::clone(&dcr_resolver) as _);
+    let dcr_broker = RecordingPinnedBroker::new(|req, _| match req.url.as_str() {
+        "https://rebind.example.com/.well-known/oauth-protected-resource/mcp" => {
+            json_broker_response(
+                200,
+                &req.url,
+                &json!({
+                    "resource": "https://rebind.example.com/mcp",
+                    "authorization_servers": ["https://rebind.example.com"]
+                }),
+            )
+        }
+        "https://rebind.example.com/.well-known/oauth-authorization-server" => {
+            json_broker_response(
+                200,
+                &req.url,
+                &json!({
+                    "issuer": "https://rebind.example.com",
+                    "authorization_endpoint": "https://rebind.example.com/authorize",
+                    "token_endpoint": "https://rebind.example.com/token",
+                    "registration_endpoint": "https://rebind.example.com/register",
+                    "code_challenge_methods_supported": ["S256"]
+                }),
+            )
+        }
+        _ => json_broker_response(200, &req.url, &json!({ "unexpected": true })),
+    });
+    let discovered = discover_oauth_metadata(
+        &dcr_broker,
+        "https://rebind.example.com/mcp",
+        HttpBrokerEpochs::default(),
+        &OAuthDiscoveryOptions {
+            url_policy: dcr_policy.clone(),
+            ..OAuthDiscoveryOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(dcr_broker.pinned_call_count(), 2);
+    assert_eq!(
+        dcr_broker.recorded_pinned_addrs(),
+        vec![vec![public_addr], vec![public_addr]]
+    );
+
+    let dcr_req = DynamicClientRegistrationRequest::native_pkce(
+        "oms-rebind-dcr",
+        "http://127.0.0.1:4603/callback",
+        &["mcp:read".to_owned()],
+    )
+    .unwrap();
+    let dcr_err = register_dynamic_client(
+        &dcr_broker,
+        discovered
+            .authorization_server
+            .registration_endpoint
+            .as_deref()
+            .unwrap(),
+        &dcr_req,
+        HttpBrokerEpochs::default(),
+        &dcr_policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(dcr_err, McpError::OAuth(_)),
+        "rebound DCR call must fail closed, got {dcr_err:?}"
+    );
+    assert_eq!(dcr_resolver.lookup_count(), 3);
+    assert_eq!(
+        dcr_broker.pinned_call_count(),
+        2,
+        "rebound DCR must never hit the broker"
+    );
+    assert_eq!(dcr_broker.unpinned_call_count(), 0);
+
+    // ------------------------------------------------------------------------
+    // Case 3: DCR succeeds pinned to public IP (hop 1), then authorization-code
+    // token exchange on the same hostname rebinds to loopback (hop 2).
+    // ------------------------------------------------------------------------
+    let token_resolver = Arc::new(SequenceDnsResolver::new(vec![(
+        "rebind.example.com",
+        vec![vec![public_ip], vec![private_loopback]],
+    )]));
+    let token_policy = OAuthUrlPolicy::strict().with_dns_resolver(Arc::clone(&token_resolver) as _);
+    let token_broker = RecordingPinnedBroker::new(|req, _| {
+        if req.url == "https://rebind.example.com/register" {
+            json_broker_response(
+                201,
+                &req.url,
+                &json!({
+                    "client_id": "dcr-pinned-client",
+                    "client_secret": "dcr-pinned-secret-value"
+                }),
+            )
+        } else {
+            json_broker_response(200, &req.url, &json!({ "unexpected": true }))
+        }
+    });
+    let store = InMemoryOAuthSecretStore::new();
+    let session_id = SessionId::new(103);
+    let auth_domain = AuthorizationDomain::new("domain-rebind-token").unwrap();
+    let mut login_cfg = OAuthLoginConfig::new(
+        "https://rebind.example.com/authorize",
+        "https://rebind.example.com/token",
+        "http://127.0.0.1:4603/callback",
+    );
+    login_cfg.registration_endpoint = Some("https://rebind.example.com/register".to_owned());
+    login_cfg.url_policy = token_policy;
+    let mut flow =
+        McpOAuthLoginFlow::new("rebind-srv", session_id, auth_domain.clone(), login_cfg).unwrap();
+    let prompt = flow
+        .begin(&token_broker, &store, HttpBrokerEpochs::default(), 1_000)
+        .await
+        .unwrap();
+    assert_eq!(token_broker.pinned_call_count(), 1);
+    assert_eq!(
+        token_broker.recorded_pinned_addrs(),
+        vec![vec![public_addr]]
+    );
+
+    let cb = OAuthCallbackCode {
+        code: RedactedSecret::new("auth-code-rebind-sentinel").unwrap(),
+        state: prompt.state,
+    };
+    let tok_err = flow
+        .complete_callback(
+            &cb,
+            &token_broker,
+            &store,
+            HttpBrokerEpochs::default(),
+            2_000,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(tok_err, McpError::OAuth(_)),
+        "rebound token exchange must fail closed, got {tok_err:?}"
+    );
+    let tok_diag = format!("{tok_err} / {tok_err:?}");
+    assert!(!tok_diag.contains("auth-code-rebind-sentinel"));
+    assert!(!tok_diag.contains("dcr-pinned-secret-value"));
+    assert_eq!(token_resolver.lookup_count(), 2);
+    assert_eq!(
+        token_broker.pinned_call_count(),
+        1,
+        "rebound token exchange must never hit the broker"
+    );
+    assert_eq!(token_broker.unpinned_call_count(), 0);
+
+    // ------------------------------------------------------------------------
+    // Case 4: Single-hop connection-time DNS rebinding (validation gets public,
+    // immediate 2nd DNS answer is IMDS):
+    // - Pinning broker receives ONLY the validated public IP (`93.184.216.34:443`)
+    //   even though the resolver's next answer is ALREADY `169.254.169.254`.
+    // - Non-pinning broker fails closed and NEVER sends the request.
+    // ------------------------------------------------------------------------
+    let conn_time_resolver = Arc::new(SequenceDnsResolver::new(vec![(
+        "rebind.example.com",
+        vec![vec![public_ip], vec![private_imds]],
+    )]));
+    let conn_time_policy =
+        OAuthUrlPolicy::strict().with_dns_resolver(Arc::clone(&conn_time_resolver) as _);
+    let refresh_broker = RecordingPinnedBroker::new(|req, _| {
+        json_broker_response(
+            200,
+            &req.url,
+            &json!({
+                "access_token": "rotated-pinned-access-token",
+                "refresh_token": "rotated-pinned-refresh-token",
+                "expires_in": 3600
+            }),
+        )
+    });
+    let access_handle = oauth_access_token_handle(session_id, &auth_domain, "refresh-srv").unwrap();
+    let refresh_handle =
+        oauth_refresh_token_handle(session_id, &auth_domain, "refresh-srv").unwrap();
+    store
+        .put_secret(&access_handle, RedactedSecret::new("old-access").unwrap())
+        .await
+        .unwrap();
+    store
+        .put_secret(&refresh_handle, RedactedSecret::new("old-refresh").unwrap())
+        .await
+        .unwrap();
+    let token_handle = oms_tool_mcp_bridge::OAuthTokenHandle {
+        access_token_handle: access_handle.clone(),
+        refresh_token_handle: Some(refresh_handle),
+        client_secret_handle: None,
+        client_id: Some("cid-refresh".to_owned()),
+        issuer: Some("https://rebind.example.com".to_owned()),
+        token_endpoint: "https://rebind.example.com/token".to_owned(),
+        authorization_endpoint: "https://rebind.example.com/authorize".to_owned(),
+        resource: None,
+        resource_is_fallback: false,
+        granted_scopes: vec!["mcp:read".to_owned()],
+        expires_at_unix_ms: 1_500,
+        expires_inferred: false,
+    };
+
+    // First refresh pins to the 1st (public) answer; the resolver has already flipped to IMDS
+    // for any unpinned connection-time re-lookup, which is completely bypassed by pinning!
+    let refreshed = refresh_oauth_token_handle(
+        &token_handle,
+        &refresh_broker,
+        &store,
+        HttpBrokerEpochs::default(),
+        &conn_time_policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        3_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refresh_broker.pinned_call_count(), 1);
+    assert_eq!(refresh_broker.unpinned_call_count(), 0);
+    assert_eq!(
+        refresh_broker.recorded_pinned_addrs(),
+        vec![vec![public_addr]]
+    );
+
+    // Second refresh re-resolves DNS, sees the rebound IMDS IP, and refuses BEFORE the broker.
+    let rebound_refresh_err = refresh_oauth_token_handle(
+        &refreshed,
+        &refresh_broker,
+        &store,
+        HttpBrokerEpochs::default(),
+        &conn_time_policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        4_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rebound_refresh_err, McpError::OAuth(_)));
+    assert_eq!(conn_time_resolver.lookup_count(), 2);
+    assert_eq!(refresh_broker.pinned_call_count(), 1);
+    assert_eq!(refresh_broker.unpinned_call_count(), 0);
+
+    // ------------------------------------------------------------------------
+    // Case 5: RFC 7009 token revocation — 1st call succeeds pinned to public IP
+    // and scrubs token; 2nd call rebinds to IPv6 ULA IMDS and fails closed.
+    // ------------------------------------------------------------------------
+    let revoke_resolver = Arc::new(SequenceDnsResolver::new(vec![(
+        "rebind.example.com",
+        vec![vec![public_ip], vec![private_ula]],
+    )]));
+    let revoke_policy =
+        OAuthUrlPolicy::strict().with_dns_resolver(Arc::clone(&revoke_resolver) as _);
+    let revoke_broker = RecordingPinnedBroker::new(|req, _| {
+        json_broker_response(200, &req.url, &json!({ "revoked": true }))
+    });
+    let revoke_req = OAuthRevocationRequest {
+        revocation_endpoint: "https://rebind.example.com/revoke".to_owned(),
+        token_handle: access_handle.clone(),
+        token_type_hint: Some("access_token".to_owned()),
+        client_id: Some("cid-refresh".to_owned()),
+        client_secret_handle: None,
+    };
+    revoke_oauth_token(
+        &revoke_req,
+        &revoke_broker,
+        &store,
+        HttpBrokerEpochs::default(),
+        &revoke_policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(store.get_secret(&access_handle).await.unwrap().is_none());
+    assert_eq!(revoke_broker.pinned_call_count(), 1);
+    assert_eq!(
+        revoke_broker.recorded_pinned_addrs(),
+        vec![vec![public_addr]]
+    );
+
+    store
+        .put_secret(
+            &access_handle,
+            RedactedSecret::new("second-token-must-remain").unwrap(),
+        )
+        .await
+        .unwrap();
+    let rebound_revoke_err = revoke_oauth_token(
+        &revoke_req,
+        &revoke_broker,
+        &store,
+        HttpBrokerEpochs::default(),
+        &revoke_policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rebound_revoke_err, McpError::OAuth(_)));
+    assert_eq!(revoke_resolver.lookup_count(), 2);
+    assert_eq!(revoke_broker.pinned_call_count(), 1);
+    assert_eq!(revoke_broker.unpinned_call_count(), 0);
+    assert!(store.get_secret(&access_handle).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn oauth_redirect_hops_re_resolve_and_block_dns_rebinding_to_private_space() {
+    let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let public_addr = SocketAddr::new(public_ip, 443);
+    let private_imds = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+    let private_rfc1918 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+
+    // 1. SameOriginOnly redirect hop re-resolves DNS and blocks rebinding on hop 2.
+    let same_origin_resolver = Arc::new(SequenceDnsResolver::new(vec![(
+        "rebind.example.com",
+        vec![vec![public_ip], vec![private_imds]],
+    )]));
+    let same_origin_policy = OAuthUrlPolicy::strict()
+        .with_redirect_policy(RedirectPolicy::SameOriginOnly)
+        .with_dns_resolver(Arc::clone(&same_origin_resolver) as _);
+    let redirect_broker = RecordingPinnedBroker::new(|req, _| HttpBrokerResponse {
+        status: 302,
+        headers: BTreeMap::from([(
+            "location".to_owned(),
+            "https://rebind.example.com/v2/.well-known/oauth-authorization-server".to_owned(),
+        )]),
+        body: Vec::new(),
+        final_url: req.url.clone(),
+        redirect_count: 0,
+    });
+    let hop_err = discover_oauth_metadata(
+        &redirect_broker,
+        "https://rebind.example.com",
+        HttpBrokerEpochs::default(),
+        &OAuthDiscoveryOptions {
+            url_policy: same_origin_policy,
+            ..OAuthDiscoveryOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(hop_err, McpError::OAuth(_)));
+    assert_eq!(same_origin_resolver.lookup_count(), 2);
+    assert_eq!(redirect_broker.pinned_call_count(), 1);
+    assert_eq!(redirect_broker.unpinned_call_count(), 0);
+    assert_eq!(
+        redirect_broker.recorded_pinned_addrs(),
+        vec![vec![public_addr]]
+    );
+
+    // 2. AllowListedOrigins cross-origin hop resolves the allowlisted destination host and
+    // blocks it if it resolves to private space.
+    let allowlist_resolver = Arc::new(
+        StaticOAuthDnsResolver::new()
+            .with_record("front.example.com", vec![public_ip])
+            .with_record("idp-hop.example.com", vec![private_rfc1918]),
+    );
+    let allowlist_policy = OAuthUrlPolicy::strict()
+        .with_redirect_policy(RedirectPolicy::AllowListedOrigins {
+            origins: vec!["https://idp-hop.example.com".to_owned()],
+        })
+        .with_dns_resolver(allowlist_resolver);
+    let hop_broker = RecordingPinnedBroker::new(|req, _| HttpBrokerResponse {
+        status: 302,
+        headers: BTreeMap::from([(
+            "location".to_owned(),
+            "https://idp-hop.example.com/metadata".to_owned(),
+        )]),
+        body: Vec::new(),
+        final_url: req.url.clone(),
+        redirect_count: 0,
+    });
+    let cross_err = discover_oauth_metadata(
+        &hop_broker,
+        "https://front.example.com",
+        HttpBrokerEpochs::default(),
+        &OAuthDiscoveryOptions {
+            url_policy: allowlist_policy,
+            ..OAuthDiscoveryOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(cross_err, McpError::OAuth(_)));
+    assert_eq!(hop_broker.pinned_call_count(), 1);
+    assert_eq!(hop_broker.unpinned_call_count(), 0);
+    assert_eq!(
+        hop_broker.recorded_urls(),
+        vec![(
+            "GET".to_owned(),
+            "https://front.example.com/.well-known/oauth-protected-resource".to_owned()
+        )]
+    );
+
+    // 3. Cross-origin 307 redirect on a secret token POST body is refused even when the target
+    // origin is allowlisted and resolves to a public IP.
+    let secret_hop_resolver = Arc::new(
+        StaticOAuthDnsResolver::new()
+            .with_record("token-front.example.com", vec![public_ip])
+            .with_record("token-other.example.com", vec![public_ip]),
+    );
+    let secret_hop_policy = OAuthUrlPolicy::strict()
+        .with_redirect_policy(RedirectPolicy::AllowListedOrigins {
+            origins: vec!["https://token-other.example.com".to_owned()],
+        })
+        .with_dns_resolver(secret_hop_resolver);
+    let secret_hop_broker = RecordingPinnedBroker::new(|req, _| HttpBrokerResponse {
+        status: 307,
+        headers: BTreeMap::from([(
+            "location".to_owned(),
+            "https://token-other.example.com/revoke".to_owned(),
+        )]),
+        body: Vec::new(),
+        final_url: req.url.clone(),
+        redirect_count: 0,
+    });
+    let store = InMemoryOAuthSecretStore::new();
+    let tok_handle = oauth_access_token_handle(
+        SessionId::new(104),
+        &AuthorizationDomain::new("domain-secret-307").unwrap(),
+        "hop-srv",
+    )
+    .unwrap();
+    store
+        .put_secret(
+            &tok_handle,
+            RedactedSecret::new("must-never-forward-cross-origin").unwrap(),
+        )
+        .await
+        .unwrap();
+    let secret_307_err = revoke_oauth_token(
+        &OAuthRevocationRequest {
+            revocation_endpoint: "https://token-front.example.com/revoke".to_owned(),
+            token_handle: tok_handle,
+            token_type_hint: Some("access_token".to_owned()),
+            client_id: Some("cid-hop".to_owned()),
+            client_secret_handle: None,
+        },
+        &secret_hop_broker,
+        &store,
+        HttpBrokerEpochs::default(),
+        &secret_hop_policy,
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&secret_307_err, McpError::OAuth(msg) if msg.contains("secret OAuth request body")),
+        "expected cross-origin secret body refusal, got {secret_307_err:?}"
+    );
+    assert_eq!(secret_hop_broker.pinned_call_count(), 1);
+    assert_eq!(secret_hop_broker.unpinned_call_count(), 0);
+
+    // Sanity check `validate_and_resolve_oauth_url` returns exact pinned SocketAddrs.
+    let ok_resolver =
+        Arc::new(StaticOAuthDnsResolver::new().with_record("ok.example.com", vec![public_ip]));
+    let ok_policy = OAuthUrlPolicy::strict().with_dns_resolver(ok_resolver);
+    let validated = validate_and_resolve_oauth_url("https://ok.example.com/token", &ok_policy)
+        .await
+        .unwrap();
+    assert_eq!(validated.pinned_addrs, vec![public_addr]);
 }

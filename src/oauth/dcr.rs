@@ -3,7 +3,6 @@
 
 use std::{collections::BTreeMap, fmt, time::Duration};
 
-use oms_contracts::HttpBrokerRequest;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,11 +11,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use super::{
     credentials::RedactedSecret,
     discovery::MAX_OAUTH_METADATA_BYTES,
+    pinned_http::{PinnedOAuthHttpRequest, execute_pinned_oauth_http},
     token_exchange::extract_safe_oauth_error_code,
-    url_guard::{
-        OAuthUrlPolicy, validate_oauth_redirect_uri, validate_oauth_url,
-        verify_response_redirect_safety,
-    },
+    url_guard::{OAuthUrlPolicy, validate_oauth_redirect_uri, validate_oauth_url},
 };
 use crate::{client::HttpBrokerEpochs, error::McpError};
 
@@ -118,31 +115,24 @@ pub async fn register_dynamic_client(
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     headers.insert("accept".to_owned(), "application/json".to_owned());
-    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
 
-    let broker_req = HttpBrokerRequest {
-        method: "POST".to_owned(),
-        url: parsed_url.to_string(),
-        headers,
-        body,
-        secret_handle: None,
-        credential_header: None,
-        credential_prefix: None,
-        credential_scope: None,
-        redirect_policy: policy.redirect_policy.clone(),
-        timeout_ms,
-        lease_epoch: epochs.lease_epoch,
-        policy_epoch: epochs.policy_epoch,
-        capability_epoch: epochs.capability_epoch,
-    };
-
-    let mut resp = broker
-        .execute_http(broker_req)
-        .await
-        .map_err(|err| McpError::OAuth(format!("RFC 7591 registration request failed: {err}")))?;
-    let resp_body = Zeroizing::new(std::mem::take(&mut resp.body));
-
-    verify_response_redirect_safety(&parsed_url, &resp, policy)?;
+    let reply = execute_pinned_oauth_http(
+        broker,
+        PinnedOAuthHttpRequest {
+            method: "POST",
+            url: parsed_url.to_string(),
+            headers,
+            body: Zeroizing::new(body),
+            contains_secrets: false,
+            context_label: "RFC 7591 registration request",
+        },
+        epochs,
+        policy,
+        timeout,
+    )
+    .await?;
+    let resp = reply.response;
+    let resp_body = reply.body;
 
     if resp_body.len() > MAX_OAUTH_METADATA_BYTES {
         return Err(McpError::PayloadTooLarge {

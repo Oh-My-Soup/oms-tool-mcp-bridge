@@ -1,9 +1,9 @@
-//! Brokered OAuth 2.0 token endpoint exchange, `refresh_token` rotation, and transient secret
-//! buffer zeroization (`R19`, `CS-34`, `CS-36`, `CS-37`).
+//! Brokered OAuth 2.0 token endpoint exchange, `refresh_token` rotation, RFC 7009 token
+//! revocation, and transient secret buffer zeroization (`R19`, `CS-34`, `CS-36`, `CS-37`).
 
 use std::{collections::BTreeMap, fmt, time::Duration};
 
-use oms_contracts::HttpBrokerRequest;
+use oms_contracts::SecretHandleId;
 use oms_sdk::HttpCredentialBroker;
 use serde::Deserialize;
 use serde_json::Value;
@@ -13,8 +13,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use super::{
     credentials::{OAuthSecretBrokerStore, OAuthTokenHandle, RedactedSecret},
     discovery::parse_scope_list,
+    pinned_http::{PinnedOAuthHttpRequest, execute_pinned_oauth_http},
     pkce::{DEFAULT_INFERRED_EXPIRES_IN_SECS, MAX_OAUTH_TOKEN_RESPONSE_BYTES},
-    url_guard::{OAuthUrlPolicy, validate_oauth_url, verify_response_redirect_safety},
+    url_guard::{OAuthUrlPolicy, validate_oauth_url},
 };
 use crate::{client::HttpBrokerEpochs, error::McpError};
 
@@ -57,16 +58,11 @@ impl SecretFormBody {
         self.bytes.capacity()
     }
 
-    /// Transfer ownership of the single encoded buffer into [`HttpBrokerRequest::body`] right at
-    /// the [`HttpCredentialBroker::execute_http`] handoff boundary, after every fallible URL,
-    /// policy, and header validation step has succeeded.
-    ///
-    /// Because `oms_contracts::HttpBrokerRequest::body` is an owned `Vec<u8>` without
-    /// `ZeroizeOnDrop` and `HttpBrokerRequest` supports header-only (not form-body) secret
-    /// injection, moving the single allocation avoids creating a second heap copy; scrubbing of
-    /// `req.body` after transport transmission is the broker implementation's responsibility.
-    fn into_broker_body(mut self) -> Vec<u8> {
-        std::mem::take(&mut *self.bytes)
+    /// Transfer ownership of the zeroizing form buffer into [`PinnedOAuthHttpRequest`] so it
+    /// remains protected by [`Zeroizing`] across DNS resolution, SSRF checks, and any redirect
+    /// refusal before handoff to [`HttpCredentialBroker::execute_http_pinned`].
+    fn into_zeroizing_bytes(mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(std::mem::take(&mut *self.bytes))
     }
 }
 
@@ -198,32 +194,24 @@ pub(super) async fn post_token_request(
         "application/x-www-form-urlencoded".to_owned(),
     );
     headers.insert("accept".to_owned(), "application/json".to_owned());
-    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-    let url = token_url.to_string();
 
-    let req = HttpBrokerRequest {
-        method: "POST".to_owned(),
-        url,
-        headers,
-        body: body.into_broker_body(),
-        secret_handle: None,
-        credential_header: None,
-        credential_prefix: None,
-        credential_scope: None,
-        redirect_policy: policy.redirect_policy.clone(),
-        timeout_ms,
-        lease_epoch: epochs.lease_epoch,
-        policy_epoch: epochs.policy_epoch,
-        capability_epoch: epochs.capability_epoch,
-    };
-
-    let mut resp = broker
-        .execute_http(req)
-        .await
-        .map_err(|err| McpError::OAuth(format!("OAuth token request failed: {err}")))?;
-    let resp_body = Zeroizing::new(std::mem::take(&mut resp.body));
-
-    verify_response_redirect_safety(&token_url, &resp, policy)?;
+    let reply = execute_pinned_oauth_http(
+        broker,
+        PinnedOAuthHttpRequest {
+            method: "POST",
+            url: token_url.to_string(),
+            headers,
+            body: body.into_zeroizing_bytes(),
+            contains_secrets: true,
+            context_label: "OAuth token request",
+        },
+        epochs,
+        policy,
+        timeout,
+    )
+    .await?;
+    let resp = reply.response;
+    let resp_body = reply.body;
 
     if resp_body.len() > MAX_OAUTH_TOKEN_RESPONSE_BYTES {
         return Err(McpError::PayloadTooLarge {
@@ -396,18 +384,135 @@ pub async fn refresh_oauth_token_handle(
     })
 }
 
+/// Request metadata for RFC 7009 OAuth 2.0 token revocation via [`revoke_oauth_token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthRevocationRequest {
+    pub revocation_endpoint: String,
+    pub token_handle: SecretHandleId,
+    pub token_type_hint: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret_handle: Option<SecretHandleId>,
+}
+
+/// Revoke an OAuth 2.0 token at an RFC 7009 `revocation_endpoint` strictly through
+/// [`HttpCredentialBroker::execute_http_pinned`] after SSRF + DNS resolution (`CS-34`, `R19`,
+/// `B5`), removing the revoked token from `secret_store` on HTTP 2xx success.
+pub async fn revoke_oauth_token(
+    request: &OAuthRevocationRequest,
+    broker: &dyn HttpCredentialBroker,
+    secret_store: &dyn OAuthSecretBrokerStore,
+    epochs: HttpBrokerEpochs,
+    policy: &OAuthUrlPolicy,
+    timeout: Duration,
+) -> Result<(), McpError> {
+    let revocation_url = validate_oauth_url(&request.revocation_endpoint, policy)?;
+
+    let token_type_hint = match request.token_type_hint.as_deref().map(str::trim) {
+        Some(hint) if !hint.is_empty() => {
+            if hint.len() > 64
+                || !hint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            {
+                return Err(McpError::OAuth(
+                    "OAuth token_type_hint contains invalid characters".to_owned(),
+                ));
+            }
+            Some(hint)
+        }
+        _ => None,
+    };
+
+    let token_secret = secret_store
+        .get_secret(&request.token_handle)
+        .await?
+        .ok_or_else(|| {
+            McpError::OAuth("token secret to revoke is missing from credential broker".to_owned())
+        })?;
+    let client_secret = match &request.client_secret_handle {
+        Some(handle) => Some(secret_store.get_secret(handle).await?.ok_or_else(|| {
+            McpError::OAuth("client secret missing from credential broker".to_owned())
+        })?),
+        None => None,
+    };
+
+    let mut pairs = Vec::with_capacity(4);
+    pairs.push(("token", token_secret.expose()));
+    if let Some(hint) = token_type_hint {
+        pairs.push(("token_type_hint", hint));
+    }
+    if let Some(ref cid) = request.client_id {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() {
+            pairs.push(("client_id", trimmed));
+        }
+    }
+    if let Some(ref secret) = client_secret {
+        pairs.push(("client_secret", secret.expose()));
+    }
+    let body = SecretFormBody::encode_form(&pairs);
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "content-type".to_owned(),
+        "application/x-www-form-urlencoded".to_owned(),
+    );
+    headers.insert("accept".to_owned(), "application/json".to_owned());
+
+    let reply = execute_pinned_oauth_http(
+        broker,
+        PinnedOAuthHttpRequest {
+            method: "POST",
+            url: revocation_url.to_string(),
+            headers,
+            body: body.into_zeroizing_bytes(),
+            contains_secrets: true,
+            context_label: "OAuth token revocation request",
+        },
+        epochs,
+        policy,
+        timeout,
+    )
+    .await?;
+
+    if reply.body.len() > MAX_OAUTH_TOKEN_RESPONSE_BYTES {
+        return Err(McpError::PayloadTooLarge {
+            max_bytes: MAX_OAUTH_TOKEN_RESPONSE_BYTES,
+            actual_bytes: reply.body.len(),
+        });
+    }
+    if !(200..300).contains(&reply.response.status) {
+        let error_code = extract_safe_oauth_error_code(reply.body.as_slice());
+        return Err(McpError::OAuth(format!(
+            "OAuth revocation endpoint returned HTTP {}{}",
+            reply.response.status,
+            error_code.map_or_else(String::new, |code| format!(" ({code})"))
+        )));
+    }
+
+    secret_store.remove_secret(&request.token_handle).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use async_trait::async_trait;
-    use oms_contracts::HttpBrokerResponse;
+    use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse};
     use oms_sdk::SdkError;
 
-    use super::*;
+    use super::{super::url_guard::StaticOAuthDnsResolver, *};
 
     struct StubTokenBroker {
-        calls: AtomicUsize,
+        pinned_calls: AtomicUsize,
+        unpinned_calls: AtomicUsize,
         status: u16,
         body: Vec<u8>,
     }
@@ -416,9 +521,24 @@ mod tests {
     impl HttpCredentialBroker for StubTokenBroker {
         async fn execute_http(
             &self,
-            req: HttpBrokerRequest,
+            _req: HttpBrokerRequest,
         ) -> Result<HttpBrokerResponse, SdkError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.unpinned_calls.fetch_add(1, Ordering::SeqCst);
+            Err(SdkError::CapabilityDenied(
+                "unpinned execute_http must never be called for OAuth".to_owned(),
+            ))
+        }
+
+        async fn execute_http_pinned(
+            &self,
+            req: HttpBrokerRequest,
+            pinned_addrs: &[SocketAddr],
+        ) -> Result<HttpBrokerResponse, SdkError> {
+            assert!(
+                !pinned_addrs.is_empty(),
+                "OAuth token call must supply non-empty pinned socket addresses"
+            );
+            self.pinned_calls.fetch_add(1, Ordering::SeqCst);
             Ok(HttpBrokerResponse {
                 status: self.status,
                 headers: BTreeMap::new(),
@@ -472,9 +592,14 @@ mod tests {
 
     #[tokio::test]
     async fn post_token_request_validates_before_handoff_and_redacts_json_parse_errors() {
-        let strict = OAuthUrlPolicy::strict();
+        let resolver = Arc::new(StaticOAuthDnsResolver::new().with_record(
+            "auth.example.com",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        ));
+        let strict = OAuthUrlPolicy::strict().with_dns_resolver(resolver);
         let broker = StubTokenBroker {
-            calls: AtomicUsize::new(0),
+            pinned_calls: AtomicUsize::new(0),
+            unpinned_calls: AtomicUsize::new(0),
             status: 200,
             body: br#"{"access_token":"secret-access-sentinel","expires_in":"secret-type-leak"}"#
                 .to_vec(),
@@ -498,7 +623,8 @@ mod tests {
         .await
         .err()
         .expect("SSRF token endpoint must be rejected");
-        assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.pinned_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.unpinned_calls.load(Ordering::SeqCst), 0);
         let ssrf_diag = format!("{ssrf_err} / {ssrf_err:?}");
         assert!(!ssrf_diag.contains("refresh-secret-sentinel"));
         assert!(!ssrf_diag.contains("client-secret-sentinel"));
@@ -517,7 +643,8 @@ mod tests {
         .err()
         .expect("empty token body must be rejected");
         assert!(matches!(empty_err, McpError::OAuth(_)));
-        assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.pinned_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.unpinned_calls.load(Ordering::SeqCst), 0);
 
         // Malformed / wrong-typed JSON response must never echo secret field values into McpError.
         let valid_body = SecretFormBody::encode_form(&[
@@ -536,7 +663,8 @@ mod tests {
         .await
         .err()
         .expect("wrong-typed expires_in JSON must fail parsing");
-        assert_eq!(broker.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(broker.pinned_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(broker.unpinned_calls.load(Ordering::SeqCst), 0);
         let parse_diag = format!("{parse_err} / {parse_err:?}");
         assert!(parse_diag.contains("invalid JSON from OAuth token endpoint"));
         assert!(!parse_diag.contains("secret-type-leak"));
@@ -545,7 +673,8 @@ mod tests {
 
         // Non-2xx token error response must surface only sanitized error code, never raw tokens.
         let err_broker = StubTokenBroker {
-            calls: AtomicUsize::new(0),
+            pinned_calls: AtomicUsize::new(0),
+            unpinned_calls: AtomicUsize::new(0),
             status: 400,
             body: br#"{"error":"invalid_grant","access_token":"secret-error-body-token"}"#.to_vec(),
         };
@@ -561,6 +690,8 @@ mod tests {
         .await
         .err()
         .expect("HTTP 400 token response must fail");
+        assert_eq!(err_broker.pinned_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(err_broker.unpinned_calls.load(Ordering::SeqCst), 0);
         let http_diag = format!("{http_err}");
         assert!(http_diag.contains("invalid_grant"));
         assert!(!http_diag.contains("secret-error-body-token"));

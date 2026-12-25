@@ -8,14 +8,15 @@ use std::{
     time::Duration,
 };
 
-use oms_contracts::HttpBrokerRequest;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
+use zeroize::Zeroizing;
 
-use super::url_guard::{
-    OAuthUrlPolicy, normalize_issuer_url, validate_oauth_url, verify_response_redirect_safety,
+use super::{
+    pinned_http::{PinnedOAuthHttpRequest, execute_pinned_oauth_http},
+    url_guard::{OAuthUrlPolicy, normalize_issuer_url, validate_oauth_url},
 };
 use crate::{client::HttpBrokerEpochs, error::McpError};
 
@@ -505,10 +506,6 @@ pub async fn discover_oauth_metadata(
     })
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "timeout milliseconds are strictly bounded far below u64::MAX"
-)]
 async fn fetch_metadata_json(
     broker: &dyn HttpCredentialBroker,
     url: &Url,
@@ -519,42 +516,35 @@ async fn fetch_metadata_json(
     let mut headers = BTreeMap::new();
     headers.insert("accept".to_owned(), "application/json".to_owned());
 
-    let req = HttpBrokerRequest {
-        method: "GET".to_owned(),
-        url: url.to_string(),
-        headers,
-        body: Vec::new(),
-        secret_handle: None,
-        credential_header: None,
-        credential_prefix: None,
-        credential_scope: None,
-        redirect_policy: policy.redirect_policy.clone(),
-        timeout_ms: timeout.as_millis() as u64,
-        lease_epoch: epochs.lease_epoch,
-        policy_epoch: epochs.policy_epoch,
-        capability_epoch: epochs.capability_epoch,
-    };
+    let reply = execute_pinned_oauth_http(
+        broker,
+        PinnedOAuthHttpRequest {
+            method: "GET",
+            url: url.to_string(),
+            headers,
+            body: Zeroizing::new(Vec::new()),
+            contains_secrets: false,
+            context_label: "OAuth metadata fetch",
+        },
+        epochs,
+        policy,
+        timeout,
+    )
+    .await?;
 
-    let resp = broker
-        .execute_http(req)
-        .await
-        .map_err(|err| McpError::OAuth(format!("OAuth metadata fetch failed: {err}")))?;
-
-    verify_response_redirect_safety(url, &resp, policy)?;
-
-    if resp.status == 404 {
+    if reply.response.status == 404 {
         return Ok(None);
     }
-    if !(200..300).contains(&resp.status) {
+    if !(200..300).contains(&reply.response.status) {
         return Ok(None);
     }
-    if resp.body.len() > MAX_OAUTH_METADATA_BYTES {
+    if reply.body.len() > MAX_OAUTH_METADATA_BYTES {
         return Err(McpError::PayloadTooLarge {
             max_bytes: MAX_OAUTH_METADATA_BYTES,
-            actual_bytes: resp.body.len(),
+            actual_bytes: reply.body.len(),
         });
     }
-    let parsed: Value = serde_json::from_slice(&resp.body)
+    let parsed: Value = serde_json::from_slice(reply.body.as_slice())
         .map_err(|err| McpError::OAuth(format!("invalid JSON in OAuth metadata: {err}")))?;
     if !parsed.is_object() {
         return Ok(None);
