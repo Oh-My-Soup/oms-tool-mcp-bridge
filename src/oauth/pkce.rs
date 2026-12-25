@@ -275,11 +275,17 @@ pub enum OAuthLoginState {
     },
 }
 
+enum PendingClientSecret {
+    None,
+    ExistingHandle(SecretHandleId),
+    PendingDcr(RedactedSecret),
+}
+
 struct PendingPkceSession {
     pkce: PkcePair,
     expected_state: String,
     client_id: Option<String>,
-    client_secret_handle: Option<SecretHandleId>,
+    client_secret: PendingClientSecret,
     effective_resource: Option<String>,
     requested_scopes: Vec<String>,
     created_at_unix_ms: u64,
@@ -351,8 +357,9 @@ impl McpOAuthLoginFlow {
 
     /// Transition `Initialized -> AwaitingCallback`:
     /// 1. Optionally performs RFC 7591 Dynamic Client Registration when `client_id` is absent and
-    ///    `registration_endpoint` is advertised (storing any issued `client_secret` strictly via
-    ///    `secret_store`).
+    ///    `registration_endpoint` is advertised (holding any issued `client_secret` transiently
+    ///    until [`Self::complete_callback`] succeeds so aborted logins never corrupt or orphan
+    ///    stored credentials).
     /// 2. Generates a fresh PKCE (`S256`) verifier/challenge and CSRF `state`.
     /// 3. Builds the authorization URL without exposing the secret `code_verifier`.
     pub async fn begin(
@@ -362,6 +369,7 @@ impl McpOAuthLoginFlow {
         epochs: HttpBrokerEpochs,
         now_unix_ms: u64,
     ) -> Result<OAuthAuthorizationPrompt, McpError> {
+        let _ = secret_store;
         if !matches!(self.state, OAuthLoginState::Initialized) {
             return Err(McpError::OAuth(
                 "PKCE login flow can only begin from Initialized state".to_owned(),
@@ -369,7 +377,10 @@ impl McpOAuthLoginFlow {
         }
 
         let mut client_id = self.config.client_id.clone().filter(|val| !val.is_empty());
-        let mut client_secret_handle = self.config.client_secret_handle.clone();
+        let mut client_secret = match self.config.client_secret_handle.clone() {
+            Some(handle) => PendingClientSecret::ExistingHandle(handle),
+            None => PendingClientSecret::None,
+        };
 
         if client_id.is_none() {
             if let Some(ref reg_url) = self.config.registration_endpoint {
@@ -397,15 +408,9 @@ impl McpOAuthLoginFlow {
                     }
                 };
                 client_id = Some(registered.client_id);
-                if let Some(secret) = registered.client_secret {
-                    let handle = oauth_client_secret_handle(
-                        self.session_id,
-                        &self.auth_domain,
-                        &self.server_id,
-                    )?;
-                    secret_store.put_secret(&handle, secret).await?;
-                    client_secret_handle = Some(handle);
-                }
+                client_secret = registered
+                    .client_secret
+                    .map_or(PendingClientSecret::None, PendingClientSecret::PendingDcr);
             }
         }
 
@@ -460,7 +465,7 @@ impl McpOAuthLoginFlow {
             pkce,
             expected_state: state_token,
             client_id: client_id.clone(),
-            client_secret_handle,
+            client_secret,
             effective_resource,
             requested_scopes: self.config.scopes.clone(),
             created_at_unix_ms: now_unix_ms,
@@ -511,10 +516,41 @@ impl McpOAuthLoginFlow {
             return Err(McpError::OAuth(reason));
         }
 
-        let token_url = validate_oauth_url(&self.config.token_endpoint, &self.config.url_policy)?;
-        let client_secret = match &pending.client_secret_handle {
-            Some(handle) => secret_store.get_secret(handle).await?,
-            None => None,
+        let token_url =
+            match validate_oauth_url(&self.config.token_endpoint, &self.config.url_policy) {
+                Ok(url) => url,
+                Err(err) => {
+                    self.state = OAuthLoginState::Failed {
+                        reason: err.to_string(),
+                    };
+                    return Err(err);
+                }
+            };
+
+        let (client_secret, existing_secret_handle, commit_dcr_secret) = match pending.client_secret
+        {
+            PendingClientSecret::None => (None, None, false),
+            PendingClientSecret::ExistingHandle(handle) => {
+                let secret = match secret_store.get_secret(&handle).await {
+                    Ok(Some(secret)) => secret,
+                    Ok(None) => {
+                        let reason =
+                            "OAuth client secret missing from credential broker".to_owned();
+                        self.state = OAuthLoginState::Failed {
+                            reason: reason.clone(),
+                        };
+                        return Err(McpError::OAuth(reason));
+                    }
+                    Err(err) => {
+                        self.state = OAuthLoginState::Failed {
+                            reason: err.to_string(),
+                        };
+                        return Err(err);
+                    }
+                };
+                (Some(secret), Some(handle), false)
+            }
+            PendingClientSecret::PendingDcr(secret) => (Some(secret), None, true),
         };
 
         // Pre-size the form buffer to avoid reallocations that could leave secret copies on the heap.
@@ -572,24 +608,64 @@ impl McpOAuthLoginFlow {
             }
         };
 
-        let access_handle =
-            oauth_access_token_handle(self.session_id, &self.auth_domain, &self.server_id)?;
-        secret_store
-            .put_secret(&access_handle, token_resp.access_token)
-            .await?;
+        let commit_result: Result<
+            (
+                SecretHandleId,
+                Option<SecretHandleId>,
+                Option<SecretHandleId>,
+            ),
+            McpError,
+        > = async {
+            let access_handle =
+                oauth_access_token_handle(self.session_id, &self.auth_domain, &self.server_id)?;
+            let refresh_handle_id =
+                oauth_refresh_token_handle(self.session_id, &self.auth_domain, &self.server_id)?;
+            let dcr_secret_handle = if commit_dcr_secret {
+                Some(oauth_client_secret_handle(
+                    self.session_id,
+                    &self.auth_domain,
+                    &self.server_id,
+                )?)
+            } else {
+                None
+            };
 
-        let refresh_handle_id =
-            oauth_refresh_token_handle(self.session_id, &self.auth_domain, &self.server_id)?;
-        let refresh_handle = if let Some(refresh_secret) = token_resp.refresh_token {
             secret_store
-                .put_secret(&refresh_handle_id, refresh_secret)
+                .put_secret(&access_handle, token_resp.access_token)
                 .await?;
-            Some(refresh_handle_id)
-        } else {
-            // Re-login omitting `refresh_token` must scrub any prior stored refresh token so it
-            // cannot remain orphaned in `secret_store` even after logout.
-            secret_store.remove_secret(&refresh_handle_id).await?;
-            None
+
+            let refresh_handle = if let Some(refresh_secret) = token_resp.refresh_token {
+                secret_store
+                    .put_secret(&refresh_handle_id, refresh_secret)
+                    .await?;
+                Some(refresh_handle_id)
+            } else {
+                // Re-login omitting `refresh_token` must scrub any prior stored refresh token so it
+                // cannot remain orphaned in `secret_store` even after logout.
+                secret_store.remove_secret(&refresh_handle_id).await?;
+                None
+            };
+
+            let client_secret_handle = match (dcr_secret_handle, client_secret) {
+                (Some(handle), Some(secret)) => {
+                    secret_store.put_secret(&handle, secret).await?;
+                    Some(handle)
+                }
+                _ => existing_secret_handle,
+            };
+
+            Ok((access_handle, refresh_handle, client_secret_handle))
+        }
+        .await;
+
+        let (access_handle, refresh_handle, client_secret_handle) = match commit_result {
+            Ok(handles) => handles,
+            Err(err) => {
+                self.state = OAuthLoginState::Failed {
+                    reason: err.to_string(),
+                };
+                return Err(err);
+            }
         };
 
         let granted_scopes = if token_resp.granted_scopes.is_empty() {
@@ -601,7 +677,7 @@ impl McpOAuthLoginFlow {
         let token_handle = OAuthTokenHandle {
             access_token_handle: access_handle,
             refresh_token_handle: refresh_handle,
-            client_secret_handle: pending.client_secret_handle,
+            client_secret_handle,
             client_id: pending.client_id,
             issuer: self.config.issuer.clone(),
             token_endpoint: self.config.token_endpoint.clone(),

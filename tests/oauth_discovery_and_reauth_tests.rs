@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use oms_contracts::{
     AuthorizationDomain, ContentBlock, HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy,
-    SessionId,
+    SecretHandleId, SessionId,
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{HttpCredentialBroker, SdkError};
@@ -1164,7 +1164,7 @@ async fn oauth_secrets_are_redacted_across_debug_display_and_handles() {
     assert_eq!(format!("{secret:?}"), "[REDACTED]");
     assert_eq!(format!("{secret}"), "[REDACTED]");
 
-    let handle = oms_contracts::SecretHandleId::new("mcp-oauth-access-redact-test").unwrap();
+    let handle = SecretHandleId::new("mcp-oauth-access-redact-test").unwrap();
     store.put_secret(&handle, secret).await.unwrap();
     let store_debug = format!("{store:?}");
     assert!(!store_debug.contains(raw_access));
@@ -2486,28 +2486,39 @@ async fn concurrent_execute_with_step_up_coalesces_expired_token_refresh() {
         .await;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let challenge_count = Arc::new(AtomicUsize::new(0));
+    let attempts_a = Arc::new(AtomicUsize::new(0));
+    let attempts_b = Arc::new(AtomicUsize::new(0));
     let call_a = {
         let coord = Arc::clone(&coordinator);
         let store_ref = Arc::clone(&store);
         let barrier_ref = Arc::clone(&barrier);
+        let challenge_ref = Arc::clone(&challenge_count);
+        let attempts_ref = Arc::clone(&attempts_a);
         async move {
             let mut first = true;
             coord
                 .execute_with_step_up(&FailingConsent, |handle| {
                     let store_inner = Arc::clone(&store_ref);
                     let barrier_inner = Arc::clone(&barrier_ref);
+                    let challenge_inner = Arc::clone(&challenge_ref);
+                    let attempts_inner = Arc::clone(&attempts_ref);
                     let is_first = first;
                     first = false;
                     async move {
-                        if is_first {
-                            barrier_inner.wait().await;
-                        }
+                        attempts_inner.fetch_add(1, Ordering::SeqCst);
+                        // Capture the active bearer token BEFORE synchronizing so both callers
+                        // deterministically observe `"stale-tok"` and emit HTTP 401.
                         let secret = store_inner
                             .get_secret(&handle.unwrap())
                             .await
                             .unwrap()
                             .unwrap();
+                        if is_first {
+                            barrier_inner.wait().await;
+                        }
                         if secret.expose() == "stale-tok" {
+                            challenge_inner.fetch_add(1, Ordering::SeqCst);
                             Err(McpError::AuthChallenge {
                                 status: 401,
                                 www_authenticate: vec![
@@ -2528,25 +2539,32 @@ async fn concurrent_execute_with_step_up_coalesces_expired_token_refresh() {
         let coord = Arc::clone(&coordinator);
         let store_ref = Arc::clone(&store);
         let barrier_ref = Arc::clone(&barrier);
+        let challenge_ref = Arc::clone(&challenge_count);
+        let attempts_ref = Arc::clone(&attempts_b);
         async move {
             let mut first = true;
             coord
                 .execute_with_step_up(&FailingConsent, |handle| {
                     let store_inner = Arc::clone(&store_ref);
                     let barrier_inner = Arc::clone(&barrier_ref);
+                    let challenge_inner = Arc::clone(&challenge_ref);
+                    let attempts_inner = Arc::clone(&attempts_ref);
                     let is_first = first;
                     first = false;
                     async move {
-                        if is_first {
-                            barrier_inner.wait().await;
-                            tokio::time::sleep(Duration::from_millis(30)).await;
-                        }
+                        attempts_inner.fetch_add(1, Ordering::SeqCst);
+                        // Capture the active bearer token BEFORE synchronizing so both callers
+                        // deterministically observe `"stale-tok"` and emit HTTP 401.
                         let secret = store_inner
                             .get_secret(&handle.unwrap())
                             .await
                             .unwrap()
                             .unwrap();
+                        if is_first {
+                            barrier_inner.wait().await;
+                        }
                         if secret.expose() == "stale-tok" {
+                            challenge_inner.fetch_add(1, Ordering::SeqCst);
                             Err(McpError::AuthChallenge {
                                 status: 401,
                                 www_authenticate: vec![
@@ -2568,8 +2586,530 @@ async fn concurrent_execute_with_step_up_coalesces_expired_token_refresh() {
     assert_eq!(tok_a, "refreshed-bearer-1");
     assert_eq!(tok_b, "refreshed-bearer-1");
     assert_eq!(
+        challenge_count.load(Ordering::SeqCst),
+        2,
+        "both concurrent callers must observe the stale token and emit AuthChallenge 401"
+    );
+    assert_eq!(attempts_a.load(Ordering::SeqCst), 2);
+    assert_eq!(attempts_b.load(Ordering::SeqCst), 2);
+    assert_eq!(
         refresh_calls.load(Ordering::SeqCst),
         1,
         "concurrent 401 callers must coalesce to a single refresh_token exchange"
+    );
+}
+
+#[tokio::test]
+async fn logout_preserves_static_client_secret_for_relogin_and_peer_sessions() {
+    let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref = Arc::clone(&base_slot);
+    let token_seq = Arc::new(AtomicUsize::new(0));
+    let token_seq_ref = Arc::clone(&token_seq);
+
+    let server = start_mock_http_server(move |req| {
+        let base = base_ref.lock().unwrap().clone();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => HttpReply::json(
+                200,
+                &json!({
+                    "resource": format!("{base}/mcp"),
+                    "authorization_servers": [format!("{base}/auth")],
+                    "scopes_supported": ["mcp:read"]
+                }),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server/auth") => HttpReply::json(
+                200,
+                &json!({
+                    "issuer": format!("{base}/auth"),
+                    "authorization_endpoint": format!("{base}/auth/authorize"),
+                    "token_endpoint": format!("{base}/auth/token"),
+                    "code_challenge_methods_supported": ["S256"]
+                }),
+            ),
+            ("POST", "/auth/token") => {
+                let form: HashMap<String, String> = form_urlencoded::parse(&req.body)
+                    .map(|(key, val)| (key.into_owned(), val.into_owned()))
+                    .collect();
+                if form.get("client_secret").map(String::as_str) != Some("shared-static-secret") {
+                    return HttpReply::json(401, &json!({ "error": "invalid_client" }));
+                }
+                let seq = token_seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                HttpReply::json(
+                    200,
+                    &json!({
+                        "access_token": format!("static-access-{seq}"),
+                        "refresh_token": format!("static-refresh-{seq}"),
+                        "expires_in": 3600,
+                        "scope": "mcp:read"
+                    }),
+                )
+            }
+            _ => HttpReply::json(404, &json!({})),
+        }
+    })
+    .await;
+    *base_slot.lock().unwrap() = server.base_url.clone();
+
+    let auth_domain = AuthorizationDomain::new("domain-static-logout").unwrap();
+    let store = Arc::new(InMemoryOAuthSecretStore::new());
+    let shared_secret_handle = SecretHandleId::new("static-app-client-secret-shared").unwrap();
+    store
+        .put_secret(
+            &shared_secret_handle,
+            RedactedSecret::new("shared-static-secret").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let broker = Arc::new(LocalTcpBroker::new(Arc::clone(&store)));
+    let consent = MockConsentHandler::new(Arc::new(Mutex::new(HashMap::new())));
+
+    let mut cfg_a = McpOAuthCoordinatorConfig::new(
+        "shared-srv",
+        SessionId::new(80),
+        auth_domain.clone(),
+        format!("{}/mcp", server.base_url),
+        "http://127.0.0.1:4580/callback",
+    );
+    cfg_a.url_policy = OAuthUrlPolicy::for_loopback_tests();
+    cfg_a.client_id = Some("static-app-client".to_owned());
+    cfg_a.client_secret_handle = Some(shared_secret_handle.clone());
+
+    let mut cfg_b = McpOAuthCoordinatorConfig::new(
+        "shared-srv",
+        SessionId::new(81),
+        auth_domain,
+        format!("{}/mcp", server.base_url),
+        "http://127.0.0.1:4581/callback",
+    );
+    cfg_b.url_policy = OAuthUrlPolicy::for_loopback_tests();
+    cfg_b.client_id = Some("static-app-client".to_owned());
+    cfg_b.client_secret_handle = Some(shared_secret_handle.clone());
+
+    let coord_a = McpOAuthReauthCoordinator::new(
+        cfg_a,
+        broker.clone(),
+        store.clone(),
+        HttpBrokerEpochs::default(),
+    )
+    .unwrap();
+    let coord_b =
+        McpOAuthReauthCoordinator::new(cfg_b, broker, store.clone(), HttpBrokerEpochs::default())
+            .unwrap();
+
+    let handle_a = coord_a.authenticate(&consent, &[]).await.unwrap();
+    let handle_b = coord_b.authenticate(&consent, &[]).await.unwrap();
+    assert_eq!(
+        handle_a.client_secret_handle,
+        Some(shared_secret_handle.clone())
+    );
+    assert_eq!(
+        handle_b.client_secret_handle,
+        Some(shared_secret_handle.clone())
+    );
+
+    // Logging out session A scrubs session A's access/refresh tokens but preserves the static secret.
+    coord_a.logout().await.unwrap();
+    assert!(
+        store
+            .get_secret(&handle_a.access_token_handle)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_secret(handle_a.refresh_token_handle.as_ref().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_secret(&shared_secret_handle)
+            .await
+            .unwrap()
+            .expect("static configured client_secret must survive logout")
+            .expose(),
+        "shared-static-secret"
+    );
+
+    // Peer session B can still refresh using the shared static client secret.
+    let refreshed_b = refresh_oauth_token_handle(
+        &handle_b,
+        &LocalTcpBroker::new(Arc::clone(&store)),
+        store.as_ref(),
+        HttpBrokerEpochs::default(),
+        &OAuthUrlPolicy::for_loopback_tests(),
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        1_000_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        refreshed_b.client_secret_handle,
+        Some(shared_secret_handle.clone())
+    );
+
+    // Session A can also log back in immediately using the preserved static client secret.
+    let relogin_a = coord_a.authenticate(&consent, &[]).await.unwrap();
+    assert_eq!(relogin_a.client_secret_handle, Some(shared_secret_handle));
+}
+
+#[tokio::test]
+async fn missing_client_secret_handle_fails_closed_on_pkce_callback_and_token_refresh() {
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let token_calls_ref = Arc::clone(&token_calls);
+
+    let server = start_mock_http_server(move |req| {
+        if req.method == "POST" && req.path == "/token" {
+            token_calls_ref.fetch_add(1, Ordering::SeqCst);
+            return HttpReply::json(
+                200,
+                &json!({
+                    "access_token": "should-never-be-issued",
+                    "expires_in": 3600
+                }),
+            );
+        }
+        HttpReply::json(404, &json!({}))
+    })
+    .await;
+
+    let session_id = SessionId::new(82);
+    let auth_domain = AuthorizationDomain::new("domain-missing-secret").unwrap();
+    let store = Arc::new(InMemoryOAuthSecretStore::new());
+    let broker = LocalTcpBroker::new(Arc::clone(&store));
+    let missing_client_secret = SecretHandleId::new("missing-client-secret-handle").unwrap();
+
+    // PKCE complete_callback must fail closed without contacting token_endpoint.
+    let mut login_cfg = OAuthLoginConfig::new(
+        format!("{}/authorize", server.base_url),
+        format!("{}/token", server.base_url),
+        "http://127.0.0.1:4582/callback",
+    );
+    login_cfg.url_policy = OAuthUrlPolicy::for_loopback_tests();
+    login_cfg.client_id = Some("confidential-client".to_owned());
+    login_cfg.client_secret_handle = Some(missing_client_secret.clone());
+
+    let mut flow =
+        McpOAuthLoginFlow::new("missing-srv", session_id, auth_domain.clone(), login_cfg).unwrap();
+    let prompt = flow
+        .begin(&broker, store.as_ref(), HttpBrokerEpochs::default(), 1_000)
+        .await
+        .unwrap();
+    let callback = OAuthCallbackCode {
+        code: RedactedSecret::new("auth-code-missing-secret").unwrap(),
+        state: prompt.state,
+    };
+    let pkce_err = flow
+        .complete_callback(
+            &callback,
+            &broker,
+            store.as_ref(),
+            HttpBrokerEpochs::default(),
+            1_050,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&pkce_err, McpError::OAuth(msg) if msg.contains("client secret missing")),
+        "expected fail-closed missing client secret error on PKCE callback, got {pkce_err:?}"
+    );
+    assert!(matches!(flow.state(), OAuthLoginState::Failed { .. }));
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        0,
+        "token endpoint must not be contacted when client_secret_handle is missing"
+    );
+
+    // refresh_oauth_token_handle must likewise fail closed without contacting token_endpoint.
+    let access_handle = oauth_access_token_handle(session_id, &auth_domain, "missing-srv").unwrap();
+    let refresh_handle =
+        oauth_refresh_token_handle(session_id, &auth_domain, "missing-srv").unwrap();
+    store
+        .put_secret(
+            &refresh_handle,
+            RedactedSecret::new("valid-refresh-tok").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let token_handle = oms_tool_mcp_bridge::OAuthTokenHandle {
+        access_token_handle: access_handle,
+        refresh_token_handle: Some(refresh_handle),
+        client_secret_handle: Some(missing_client_secret),
+        client_id: Some("confidential-client".to_owned()),
+        issuer: Some(server.base_url.clone()),
+        token_endpoint: format!("{}/token", server.base_url),
+        authorization_endpoint: format!("{}/authorize", server.base_url),
+        resource: None,
+        resource_is_fallback: false,
+        granted_scopes: vec!["mcp:read".to_owned()],
+        expires_at_unix_ms: 100,
+        expires_inferred: false,
+    };
+
+    let refresh_err = refresh_oauth_token_handle(
+        &token_handle,
+        &broker,
+        store.as_ref(),
+        HttpBrokerEpochs::default(),
+        &OAuthUrlPolicy::for_loopback_tests(),
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        2_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&refresh_err, McpError::OAuth(msg) if msg.contains("client secret missing")),
+        "expected fail-closed missing client secret error on refresh, got {refresh_err:?}"
+    );
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        0,
+        "token endpoint must not be contacted on refresh when client_secret_handle is missing"
+    );
+}
+
+struct DecliningConsent;
+
+#[async_trait]
+impl OAuthConsentHandler for DecliningConsent {
+    async fn authorize(
+        &self,
+        _prompt: &OAuthAuthorizationPrompt,
+    ) -> Result<OAuthCallbackCode, McpError> {
+        Err(McpError::OAuth("user declined consent".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn aborted_cross_as_step_up_dcr_preserves_original_as_client_secret_and_avoids_orphans() {
+    let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref = Arc::clone(&base_slot);
+    let use_as_b = Arc::new(AtomicBool::new(false));
+    let use_as_b_ref = Arc::clone(&use_as_b);
+    let as_a_refresh_secrets: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let as_a_refresh_ref = Arc::clone(&as_a_refresh_secrets);
+    let as_b_dcr_calls = Arc::new(AtomicUsize::new(0));
+    let as_b_dcr_ref = Arc::clone(&as_b_dcr_calls);
+
+    let server = start_mock_http_server(move |req| {
+        let base = base_ref.lock().unwrap().clone();
+        let active_as = if use_as_b_ref.load(Ordering::SeqCst) {
+            "as-b"
+        } else {
+            "as-a"
+        };
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => HttpReply::json(
+                200,
+                &json!({
+                    "resource": format!("{base}/mcp"),
+                    "authorization_servers": [format!("{base}/{active_as}")],
+                    "scopes_supported": ["mcp:read"]
+                }),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server/as-a") => HttpReply::json(
+                200,
+                &json!({
+                    "issuer": format!("{base}/as-a"),
+                    "authorization_endpoint": format!("{base}/as-a/authorize"),
+                    "token_endpoint": format!("{base}/as-a/token"),
+                    "registration_endpoint": format!("{base}/as-a/register"),
+                    "code_challenge_methods_supported": ["S256"]
+                }),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server/as-b") => HttpReply::json(
+                200,
+                &json!({
+                    "issuer": format!("{base}/as-b"),
+                    "authorization_endpoint": format!("{base}/as-b/authorize"),
+                    "token_endpoint": format!("{base}/as-b/token"),
+                    "registration_endpoint": format!("{base}/as-b/register"),
+                    "code_challenge_methods_supported": ["S256"]
+                }),
+            ),
+            ("POST", "/as-a/register") => HttpReply::json(
+                201,
+                &json!({
+                    "client_id": "dcr-client-as-a",
+                    "client_secret": "dcr-secret-as-a"
+                }),
+            ),
+            ("POST", "/as-b/register") => {
+                as_b_dcr_ref.fetch_add(1, Ordering::SeqCst);
+                HttpReply::json(
+                    201,
+                    &json!({
+                        "client_id": "dcr-client-as-b",
+                        "client_secret": "dcr-secret-as-b"
+                    }),
+                )
+            }
+            ("POST", "/as-a/token") => {
+                let form: HashMap<String, String> = form_urlencoded::parse(&req.body)
+                    .map(|(key, val)| (key.into_owned(), val.into_owned()))
+                    .collect();
+                if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                    as_a_refresh_ref
+                        .lock()
+                        .unwrap()
+                        .push(form.get("client_secret").cloned());
+                }
+                if form.get("client_secret").map(String::as_str) != Some("dcr-secret-as-a") {
+                    return HttpReply::json(401, &json!({ "error": "invalid_client" }));
+                }
+                HttpReply::json(
+                    200,
+                    &json!({
+                        "access_token": "as-a-access",
+                        "refresh_token": "as-a-refresh",
+                        "expires_in": 3600,
+                        "scope": "mcp:read"
+                    }),
+                )
+            }
+            ("POST", "/as-b/token") => HttpReply::json(400, &json!({ "error": "invalid_grant" })),
+            _ => HttpReply::json(404, &json!({})),
+        }
+    })
+    .await;
+    *base_slot.lock().unwrap() = server.base_url.clone();
+
+    let session_id = SessionId::new(83);
+    let auth_domain = AuthorizationDomain::new("domain-cross-as-abort").unwrap();
+    let store = Arc::new(InMemoryOAuthSecretStore::new());
+    let broker = Arc::new(LocalTcpBroker::new(Arc::clone(&store)));
+    let consent = MockConsentHandler::new(Arc::new(Mutex::new(HashMap::new())));
+
+    let mut cfg = McpOAuthCoordinatorConfig::new(
+        "cross-as-srv",
+        session_id,
+        auth_domain.clone(),
+        format!("{}/mcp", server.base_url),
+        "http://127.0.0.1:4583/callback",
+    );
+    cfg.url_policy = OAuthUrlPolicy::for_loopback_tests();
+
+    let coordinator = McpOAuthReauthCoordinator::new(
+        cfg,
+        broker.clone(),
+        store.clone(),
+        HttpBrokerEpochs::default(),
+    )
+    .unwrap();
+
+    // Initial login against AS-A commits AS-A's DCR client_secret.
+    let handle_a = coordinator.authenticate(&consent, &[]).await.unwrap();
+    let client_secret_handle = handle_a.client_secret_handle.clone().unwrap();
+    assert_eq!(
+        store
+            .get_secret(&client_secret_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "dcr-secret-as-a"
+    );
+
+    // Switch PRM to AS-B and trigger step-up that completes DCR against AS-B but aborts during consent.
+    use_as_b.store(true, Ordering::SeqCst);
+    let consent_err = coordinator
+        .handle_auth_challenge(
+            403,
+            &[r#"Bearer error="insufficient_scope", scope="mcp:write""#.to_owned()],
+            &DecliningConsent,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(consent_err, McpError::OAuth(_)));
+    assert_eq!(as_b_dcr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store
+            .get_secret(&client_secret_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "dcr-secret-as-a",
+        "aborted consent after AS-B DCR must not overwrite AS-A's stored client_secret"
+    );
+
+    // Also verify token-exchange failure against AS-B leaves AS-A's stored client_secret untouched.
+    let token_err = coordinator
+        .handle_auth_challenge(
+            403,
+            &[r#"Bearer error="insufficient_scope", scope="mcp:write""#.to_owned()],
+            &consent,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(token_err, McpError::OAuth(_)));
+    assert_eq!(as_b_dcr_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store
+            .get_secret(&client_secret_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "dcr-secret-as-a",
+        "failed token exchange after AS-B DCR must not overwrite AS-A's stored client_secret"
+    );
+    assert_eq!(
+        coordinator.current_handle().await.unwrap().token_endpoint,
+        format!("{}/as-a/token", server.base_url)
+    );
+
+    // Refreshing AS-A's retained handle must transmit AS-A's original client_secret, never AS-B's.
+    let refreshed = refresh_oauth_token_handle(
+        &handle_a,
+        broker.as_ref(),
+        store.as_ref(),
+        HttpBrokerEpochs::default(),
+        &OAuthUrlPolicy::for_loopback_tests(),
+        DEFAULT_OAUTH_TOKEN_TIMEOUT,
+        10_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshed.client_id.as_deref(), Some("dcr-client-as-a"));
+    assert_eq!(
+        as_a_refresh_secrets.lock().unwrap().as_slice(),
+        &[Some("dcr-secret-as-a".to_owned())]
+    );
+
+    // Verify a brand-new login flow aborted after DCR leaks zero orphaned secrets into secret_store.
+    let orphan_store = Arc::new(InMemoryOAuthSecretStore::new());
+    let orphan_broker = LocalTcpBroker::new(Arc::clone(&orphan_store));
+    let mut fresh_cfg = OAuthLoginConfig::new(
+        format!("{}/as-b/authorize", server.base_url),
+        format!("{}/as-b/token", server.base_url),
+        "http://127.0.0.1:4584/callback",
+    );
+    fresh_cfg.url_policy = OAuthUrlPolicy::for_loopback_tests();
+    fresh_cfg.registration_endpoint = Some(format!("{}/as-b/register", server.base_url));
+
+    let mut fresh_flow =
+        McpOAuthLoginFlow::new("orphan-srv", SessionId::new(84), auth_domain, fresh_cfg).unwrap();
+    let _prompt = fresh_flow
+        .begin(
+            &orphan_broker,
+            orphan_store.as_ref(),
+            HttpBrokerEpochs::default(),
+            1_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        orphan_store.handles().await.is_empty(),
+        "DCR client_secret must remain transient until callback token exchange succeeds"
+    );
+    fresh_flow.cancel("user cancelled consent");
+    assert!(
+        orphan_store.handles().await.is_empty(),
+        "cancelled DCR login must leave zero orphaned secrets in secret_store"
     );
 }

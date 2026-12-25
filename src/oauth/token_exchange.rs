@@ -244,7 +244,9 @@ pub async fn refresh_oauth_token_handle(
             McpError::OAuth("refresh token secret missing from credential broker".to_owned())
         })?;
     let client_secret = match &current.client_secret_handle {
-        Some(handle) => secret_store.get_secret(handle).await?,
+        Some(handle) => Some(secret_store.get_secret(handle).await?.ok_or_else(|| {
+            McpError::OAuth("client secret missing from credential broker".to_owned())
+        })?),
         None => None,
     };
 

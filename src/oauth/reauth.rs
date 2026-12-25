@@ -566,7 +566,9 @@ impl McpOAuthReauthCoordinator {
                 self.secret_store.remove_secret(refresh).await?;
             }
             if let Some(ref secret) = handle.client_secret_handle {
-                self.secret_store.remove_secret(secret).await?;
+                if self.config.client_secret_handle.as_ref() != Some(secret) {
+                    self.secret_store.remove_secret(secret).await?;
+                }
             }
         }
         // Defensively scrub session-scoped derived handles even if a prior re-login omitted a

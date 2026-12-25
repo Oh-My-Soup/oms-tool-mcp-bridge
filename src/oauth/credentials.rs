@@ -92,7 +92,7 @@ impl Drop for RedactedSecret {
 impl ZeroizeOnDrop for RedactedSecret {}
 
 /// Constant-time byte-slice equality avoiding early exit on content mismatch.
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     let len_diff = left.len() ^ right.len();
     let max_len = left.len().max(right.len());
     let mut diff = u8::from(len_diff != 0);
