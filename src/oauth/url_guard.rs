@@ -183,7 +183,13 @@ pub fn verify_response_redirect_safety(
             }
         }
         RedirectPolicy::SameOriginOnly => {
-            if !response.final_url.is_empty() {
+            if response.redirect_count > 0 && response.final_url.trim().is_empty() {
+                return Err(McpError::OAuth(
+                    "OAuth HTTP redirect missing final_url cannot be verified under RedirectPolicy::SameOriginOnly"
+                        .to_owned(),
+                ));
+            }
+            if !response.final_url.trim().is_empty() {
                 let final_parsed = validate_oauth_url(&response.final_url, policy)?;
                 if final_parsed.origin() != requested_url.origin() {
                     return Err(McpError::OAuth(
@@ -193,7 +199,13 @@ pub fn verify_response_redirect_safety(
             }
         }
         RedirectPolicy::AllowListedOrigins { origins } => {
-            if !response.final_url.is_empty() {
+            if response.redirect_count > 0 && response.final_url.trim().is_empty() {
+                return Err(McpError::OAuth(
+                    "OAuth HTTP redirect missing final_url cannot be verified under RedirectPolicy::AllowListedOrigins"
+                        .to_owned(),
+                ));
+            }
+            if !response.final_url.trim().is_empty() {
                 let final_parsed = validate_oauth_url(&response.final_url, policy)?;
                 let final_origin = final_parsed.origin().ascii_serialization();
                 let allowed = final_parsed.origin() == requested_url.origin()
@@ -207,7 +219,7 @@ pub fn verify_response_redirect_safety(
         }
     }
 
-    if !response.final_url.is_empty() {
+    if !response.final_url.trim().is_empty() {
         let final_parsed = validate_oauth_url(&response.final_url, policy)?;
         if matches!(
             policy.redirect_policy,
@@ -222,11 +234,25 @@ pub fn verify_response_redirect_safety(
     Ok(())
 }
 
-/// Canonical RFC 8414 §3.3 / OIDC issuer normalization: lowercase scheme/host, no query/fragment,
-/// and trailing slashes stripped from the path.
+/// Canonical RFC 8414 §3.3 / OIDC issuer normalization: lowercase `http`/`https` scheme and host,
+/// no userinfo, query, or fragment, and trailing slashes stripped from the path.
 pub fn normalize_issuer_url(raw: &str) -> Option<String> {
+    if let Some((_, after_scheme)) = raw.split_once("://") {
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('@') {
+            return None;
+        }
+    }
     let parsed = Url::parse(raw).ok()?;
-    if parsed.query().is_some() || parsed.fragment().is_some() {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return None;
     }
     let host = parsed.host_str()?;
@@ -409,5 +435,41 @@ mod tests {
         assert!(validate_oauth_url("https://169.254.169.254/meta", &test_policy).is_err());
         assert!(validate_oauth_url("https://10.0.0.5/token", &test_policy).is_err());
         assert!(validate_oauth_url("https://[fe80::1]/token", &test_policy).is_err());
+    }
+
+    #[test]
+    fn redirect_safety_fails_closed_when_redirect_lacks_final_url_and_issuer_refuses_userinfo() {
+        let requested = Url::parse("https://auth.example.com/.well-known/oauth").unwrap();
+        let response = HttpBrokerResponse {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            body: Vec::new(),
+            final_url: String::new(),
+            redirect_count: 1,
+        };
+
+        let same_origin_policy =
+            OAuthUrlPolicy::strict().with_redirect_policy(RedirectPolicy::SameOriginOnly);
+        assert!(
+            verify_response_redirect_safety(&requested, &response, &same_origin_policy).is_err()
+        );
+
+        let allowlisted_policy =
+            OAuthUrlPolicy::strict().with_redirect_policy(RedirectPolicy::AllowListedOrigins {
+                origins: vec!["https://idp.example.com".to_owned()],
+            });
+        assert!(
+            verify_response_redirect_safety(&requested, &response, &allowlisted_policy).is_err()
+        );
+
+        assert_eq!(
+            normalize_issuer_url("https://AUTH.Example.com/tenant/"),
+            Some("https://auth.example.com/tenant".to_owned())
+        );
+        assert!(normalize_issuer_url("https://user:pass@auth.example.com/tenant").is_none());
+        assert!(normalize_issuer_url("https://user@auth.example.com/tenant").is_none());
+        assert!(normalize_issuer_url("https://@auth.example.com/tenant").is_none());
+        assert!(normalize_issuer_url("https://auth.example.com/tenant?x=1").is_none());
+        assert!(normalize_issuer_url("https://auth.example.com/tenant#frag").is_none());
     }
 }

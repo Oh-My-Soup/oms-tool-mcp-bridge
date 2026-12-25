@@ -385,6 +385,11 @@ pub async fn discover_oauth_metadata(
     let mut prm_urls = Vec::new();
     if let Some(explicit_prm) = &options.resource_metadata_url {
         let validated = validate_oauth_url(explicit_prm, &options.url_policy)?;
+        if validated.origin() != parsed_server.origin() {
+            return Err(McpError::OAuth(format!(
+                "RFC 9728 resource_metadata URL `{validated}` must share origin with server URL `{parsed_server}`"
+            )));
+        }
         prm_urls.push(validated);
     } else {
         prm_urls.extend(rfc9728_metadata_urls(&parsed_server));
@@ -401,7 +406,8 @@ pub async fn discover_oauth_metadata(
         )
         .await?
         {
-            if let Some(parsed) = parse_protected_resource_metadata(&raw_json, &options.url_policy)?
+            if let Some(parsed) =
+                parse_protected_resource_metadata(&raw_json, &parsed_server, &options.url_policy)?
             {
                 protected_resource = Some(parsed);
                 break;
@@ -410,13 +416,16 @@ pub async fn discover_oauth_metadata(
     }
 
     // Step 2: Select authorization server candidates per RFC 9728 §7.6:
-    // If PRM advertised `authorization_servers`, probe ONLY those servers!
-    let mut auth_server_candidates: Vec<(Url, bool)> = Vec::new();
+    // - If PRM advertised `authorization_servers`, probe ONLY those servers.
+    // - Else if `auth_server_hint` was explicitly supplied, probe ONLY that hint (fail closed).
+    // - Else fall back to `parsed_server` (and its origin root when `parsed_server` has a path).
+    // Every candidate enforces strict RFC 8414 §3.3 issuer validation.
+    let mut auth_server_candidates: Vec<Url> = Vec::new();
     if let Some(ref prm) = protected_resource {
         if !prm.authorization_servers.is_empty() {
             for raw_as in &prm.authorization_servers {
                 let validated = validate_oauth_url(raw_as, &options.url_policy)?;
-                auth_server_candidates.push((validated, true));
+                auth_server_candidates.push(validated);
             }
         }
     }
@@ -424,16 +433,27 @@ pub async fn discover_oauth_metadata(
     if auth_server_candidates.is_empty() {
         if let Some(hint) = &options.auth_server_hint {
             let validated = validate_oauth_url(hint, &options.url_policy)?;
-            auth_server_candidates.push((validated, true));
+            auth_server_candidates.push(validated);
+        } else {
+            let mut server_base = parsed_server.clone();
+            server_base.set_query(None);
+            server_base.set_fragment(None);
+            auth_server_candidates.push(server_base.clone());
+            if !server_base.path().trim_end_matches('/').is_empty() {
+                let origin_str = server_base.origin().ascii_serialization();
+                if let Ok(origin_url) = Url::parse(&origin_str) {
+                    if !auth_server_candidates.contains(&origin_url) {
+                        auth_server_candidates.push(origin_url);
+                    }
+                }
+            }
         }
-        auth_server_candidates.push((parsed_server.clone(), false));
     }
 
     // Step 3: Probe RFC 8414 / OIDC authorization server metadata with strict §3.3 issuer checks.
-    let mut issuer_mismatch_error: Option<String> = None;
     let mut discovered_as: Option<AuthorizationServerMetadata> = None;
 
-    'servers: for (issuer_base, require_issuer_match) in &auth_server_candidates {
+    'servers: for issuer_base in &auth_server_candidates {
         for meta_url in rfc8414_metadata_urls(issuer_base) {
             let Some(raw_json) = fetch_metadata_json(
                 broker,
@@ -446,39 +466,24 @@ pub async fn discover_oauth_metadata(
             else {
                 continue;
             };
-            match parse_authorization_server_metadata(
-                &raw_json,
-                issuer_base,
-                *require_issuer_match,
-                &options.url_policy,
-            ) {
-                Ok(Some(meta)) => {
-                    discovered_as = Some(meta);
-                    break 'servers;
-                }
-                Ok(None) => {}
-                Err(McpError::OAuth(reason)) if reason.contains("issuer mismatch") => {
-                    if issuer_mismatch_error.is_none() {
-                        issuer_mismatch_error = Some(reason);
-                    }
-                }
-                Err(err) => return Err(err),
+            if let Some(meta) =
+                parse_authorization_server_metadata(&raw_json, issuer_base, &options.url_policy)?
+            {
+                discovered_as = Some(meta);
+                break 'servers;
             }
         }
     }
 
     let Some(authorization_server) = discovered_as else {
-        if let Some(mismatch) = issuer_mismatch_error {
-            return Err(McpError::OAuth(mismatch));
-        }
         return Err(McpError::OAuth(
             "could not discover valid RFC 9728 / RFC 8414 OAuth metadata".to_owned(),
         ));
     };
 
     let (resource, resource_is_fallback) = match &protected_resource {
-        Some(prm) if !prm.resource.trim().is_empty() => (prm.resource.clone(), false),
-        _ => (parsed_server.to_string(), true),
+        Some(prm) => (prm.resource.clone(), false),
+        None => (parsed_server.to_string(), true),
     };
 
     // MCP Scope Selection Strategy: challenge scopes take precedence over PRM scopes_supported;
@@ -559,21 +564,49 @@ async fn fetch_metadata_json(
 
 fn parse_protected_resource_metadata(
     raw: &Value,
+    queried_server: &Url,
     policy: &OAuthUrlPolicy,
 ) -> Result<Option<ProtectedResourceMetadata>, McpError> {
     let Some(obj) = raw.as_object() else {
         return Ok(None);
     };
-    let resource = obj
+    let Some(resource_str) = obj
         .get("resource")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|val| !val.is_empty());
-    let auth_servers_raw = obj.get("authorization_servers").and_then(Value::as_array);
-    if resource.is_none() && auth_servers_raw.is_none() {
-        return Ok(None);
+        .filter(|val| !val.is_empty())
+    else {
+        return Err(McpError::OAuth(
+            "RFC 9728 §3.3 protected resource metadata missing required `resource`".to_owned(),
+        ));
+    };
+
+    let resource_url = validate_oauth_url(resource_str, policy)?;
+    if resource_url.query().is_some() {
+        return Err(McpError::OAuth(
+            "RFC 9728 §2 protected resource `resource` URL must not contain query parameters"
+                .to_owned(),
+        ));
+    }
+    if resource_url.origin() != queried_server.origin() {
+        return Err(McpError::OAuth(format!(
+            "RFC 9728 §3.3 resource origin mismatch: expected origin of `{queried_server}`, got `{resource_url}`"
+        )));
+    }
+    let server_path = queried_server.path().trim_end_matches('/');
+    let resource_path = resource_url.path().trim_end_matches('/');
+    let path_matches = resource_path.is_empty()
+        || server_path == resource_path
+        || server_path
+            .strip_prefix(resource_path)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !path_matches {
+        return Err(McpError::OAuth(format!(
+            "RFC 9728 §3.3 resource mismatch: `{resource_url}` does not match server `{queried_server}`"
+        )));
     }
 
+    let auth_servers_raw = obj.get("authorization_servers").and_then(Value::as_array);
     let mut authorization_servers = Vec::new();
     if let Some(entries) = auth_servers_raw {
         if entries.len() > MAX_AUTHORIZATION_SERVERS {
@@ -592,11 +625,6 @@ fn parse_protected_resource_metadata(
         }
     }
 
-    let validated_resource = match resource {
-        Some(res_str) => validate_oauth_url(res_str, policy)?.to_string(),
-        None => String::new(),
-    };
-
     let scopes_supported = read_string_array_bounded(obj.get("scopes_supported"), MAX_OAUTH_SCOPES);
     let bearer_methods_supported =
         read_string_array_bounded(obj.get("bearer_methods_supported"), 16);
@@ -606,7 +634,7 @@ fn parse_protected_resource_metadata(
         .map(ToOwned::to_owned);
 
     Ok(Some(ProtectedResourceMetadata {
-        resource: validated_resource,
+        resource: resource_url.to_string(),
         authorization_servers,
         scopes_supported,
         bearer_methods_supported,
@@ -617,7 +645,6 @@ fn parse_protected_resource_metadata(
 fn parse_authorization_server_metadata(
     raw: &Value,
     queried_base: &Url,
-    require_issuer_match: bool,
     policy: &OAuthUrlPolicy,
 ) -> Result<Option<AuthorizationServerMetadata>, McpError> {
     let Some(obj) = raw.as_object() else {
@@ -630,27 +657,24 @@ fn parse_authorization_server_metadata(
         return Ok(None);
     };
 
-    let issuer = obj
+    let Some(issuer_str) = obj
         .get("issuer")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|val| !val.is_empty());
-
-    if let Some(issuer_str) = issuer {
-        let _ = validate_oauth_url(issuer_str, policy)?;
-        if require_issuer_match {
-            let norm_issuer = normalize_issuer_url(issuer_str);
-            let norm_base = normalize_issuer_url(queried_base.as_str());
-            if norm_issuer.is_none() || norm_issuer != norm_base {
-                return Err(McpError::OAuth(format!(
-                    "RFC 8414 §3.3 issuer mismatch: expected `{queried_base}`, got `{issuer_str}`"
-                )));
-            }
-        }
-    } else if require_issuer_match {
+        .filter(|val| !val.is_empty())
+    else {
         return Err(McpError::OAuth(
             "RFC 8414 §3.3 authorization server metadata missing required `issuer`".to_owned(),
         ));
+    };
+
+    let _ = validate_oauth_url(issuer_str, policy)?;
+    let norm_issuer = normalize_issuer_url(issuer_str);
+    let norm_base = normalize_issuer_url(queried_base.as_str());
+    if norm_issuer.is_none() || norm_issuer != norm_base {
+        return Err(McpError::OAuth(format!(
+            "RFC 8414 §3.3 issuer mismatch: expected `{queried_base}`, got `{issuer_str}`"
+        )));
     }
 
     let validated_auth = validate_oauth_url(auth_ep, policy)?.to_string();
@@ -676,19 +700,18 @@ fn parse_authorization_server_metadata(
 
     let code_challenge_methods_supported =
         read_string_array_bounded(obj.get("code_challenge_methods_supported"), 16);
-    if !code_challenge_methods_supported.is_empty()
-        && !code_challenge_methods_supported
-            .iter()
-            .any(|method| method == "S256")
+    if !code_challenge_methods_supported
+        .iter()
+        .any(|method| method == "S256")
     {
         return Err(McpError::OAuth(
-            "authorization server does not support required PKCE S256 code challenge method"
+            "authorization server metadata must explicitly advertise PKCE S256 in code_challenge_methods_supported"
                 .to_owned(),
         ));
     }
 
     Ok(Some(AuthorizationServerMetadata {
-        issuer: issuer.map_or_else(|| queried_base.to_string(), ToOwned::to_owned),
+        issuer: issuer_str.to_owned(),
         authorization_endpoint: validated_auth,
         token_endpoint: validated_token,
         registration_endpoint,

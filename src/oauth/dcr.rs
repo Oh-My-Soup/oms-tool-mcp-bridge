@@ -7,11 +7,12 @@ use oms_contracts::HttpBrokerRequest;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zeroize::Zeroize;
 
 use super::{
     credentials::RedactedSecret,
     discovery::MAX_OAUTH_METADATA_BYTES,
-    pkce::extract_safe_oauth_error_code,
+    token_exchange::extract_safe_oauth_error_code,
     url_guard::{
         OAuthUrlPolicy, validate_oauth_redirect_uri, validate_oauth_url,
         verify_response_redirect_safety,
@@ -138,20 +139,27 @@ pub async fn register_dynamic_client(
         capability_epoch: epochs.capability_epoch,
     };
 
-    let resp = broker
+    let mut resp = broker
         .execute_http(broker_req)
         .await
         .map_err(|err| McpError::OAuth(format!("RFC 7591 registration request failed: {err}")))?;
-    verify_response_redirect_safety(&parsed_url, &resp, policy)?;
+    let redirect_check = verify_response_redirect_safety(&parsed_url, &resp, policy);
+    if let Err(err) = redirect_check {
+        resp.body.zeroize();
+        return Err(err);
+    }
 
     if resp.body.len() > MAX_OAUTH_METADATA_BYTES {
+        let actual_bytes = resp.body.len();
+        resp.body.zeroize();
         return Err(McpError::PayloadTooLarge {
             max_bytes: MAX_OAUTH_METADATA_BYTES,
-            actual_bytes: resp.body.len(),
+            actual_bytes,
         });
     }
     if !(200..300).contains(&resp.status) {
         let error_code = extract_safe_oauth_error_code(&resp.body);
+        resp.body.zeroize();
         return Err(McpError::OAuth(format!(
             "RFC 7591 dynamic client registration rejected with HTTP {}{}",
             resp.status,
@@ -159,11 +167,13 @@ pub async fn register_dynamic_client(
         )));
     }
 
-    let payload: Value = serde_json::from_slice(&resp.body)
+    let parse_result: Result<RawDcrResponse, _> = serde_json::from_slice(&resp.body);
+    resp.body.zeroize();
+    let mut payload = parse_result
         .map_err(|err| McpError::OAuth(format!("invalid JSON from RFC 7591 DCR: {err}")))?;
     let client_id = payload
-        .get("client_id")
-        .and_then(Value::as_str)
+        .client_id
+        .as_deref()
         .map(str::trim)
         .filter(|val| !val.is_empty() && val.len() <= 512)
         .ok_or_else(|| {
@@ -171,32 +181,47 @@ pub async fn register_dynamic_client(
         })?
         .to_owned();
 
-    let client_secret = match payload
-        .get("client_secret")
-        .and_then(Value::as_str)
-        .filter(|val| !val.is_empty())
-    {
-        Some(raw) => Some(RedactedSecret::new(raw)?),
-        None => None,
+    let client_secret = match payload.client_secret.take() {
+        Some(raw) if !raw.is_empty() => Some(RedactedSecret::new(raw)?),
+        _ => None,
     };
-    let registration_access_token = match payload
-        .get("registration_access_token")
-        .and_then(Value::as_str)
-        .filter(|val| !val.is_empty())
-    {
-        Some(raw) => Some(RedactedSecret::new(raw)?),
-        None => None,
+    let registration_access_token = match payload.registration_access_token.take() {
+        Some(raw) if !raw.is_empty() => Some(RedactedSecret::new(raw)?),
+        _ => None,
     };
 
     Ok(DynamicClientRegistrationResponse {
         client_id,
         client_secret,
-        client_id_issued_at: payload.get("client_id_issued_at").and_then(Value::as_u64),
-        client_secret_expires_at: payload
-            .get("client_secret_expires_at")
-            .and_then(Value::as_u64),
+        client_id_issued_at: payload.client_id_issued_at,
+        client_secret_expires_at: payload.client_secret_expires_at,
         registration_access_token,
     })
+}
+
+#[derive(Deserialize)]
+struct RawDcrResponse {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    client_id_issued_at: Option<u64>,
+    #[serde(default)]
+    client_secret_expires_at: Option<u64>,
+    #[serde(default)]
+    registration_access_token: Option<String>,
+}
+
+impl Drop for RawDcrResponse {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.client_secret {
+            secret.zeroize();
+        }
+        if let Some(ref mut token) = self.registration_access_token {
+            token.zeroize();
+        }
+    }
 }
 
 /// Build an RFC 7591 client-metadata JSON preview for debugging (without secrets).

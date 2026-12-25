@@ -2,24 +2,36 @@
 //! `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."` challenges (`R19`, `CS-34`,
 //! `CS-37`).
 
-use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
-use oms_contracts::SecretHandleId;
+use oms_contracts::{AuthorizationDomain, SecretHandleId, SessionId};
 use oms_sdk::HttpCredentialBroker;
 use tokio::sync::Mutex;
+use url::Url;
 
 use super::{
-    credentials::{DEFAULT_OAUTH_REFRESH_SKEW_MS, OAuthSecretBrokerStore, OAuthTokenHandle},
+    credentials::{
+        DEFAULT_OAUTH_REFRESH_SKEW_MS, OAuthSecretBrokerStore, OAuthTokenHandle,
+        oauth_access_token_handle, oauth_client_secret_handle, oauth_refresh_token_handle,
+    },
     discovery::{
-        MAX_OAUTH_SCOPES, OAuthDiscoveryOptions, OAuthDiscoveryResult, discover_oauth_metadata,
-        extract_challenge_scopes, extract_insufficient_scope, extract_resource_metadata_url,
+        AuthorizationServerMetadata, MAX_OAUTH_SCOPES, OAuthDiscoveryOptions, OAuthDiscoveryResult,
+        discover_oauth_metadata, extract_challenge_scopes, extract_insufficient_scope,
+        extract_resource_metadata_url,
     },
     pkce::{
         DEFAULT_OAUTH_LOGIN_TTL_MS, DEFAULT_OAUTH_TOKEN_TIMEOUT, McpOAuthLoginFlow,
         OAuthAuthorizationPrompt, OAuthCallbackCode, OAuthLoginConfig, refresh_oauth_token_handle,
     },
-    url_guard::{OAuthUrlPolicy, validate_oauth_redirect_uri, validate_oauth_url},
+    url_guard::{
+        OAuthUrlPolicy, normalize_issuer_url, validate_oauth_redirect_uri, validate_oauth_url,
+    },
 };
 use crate::{client::HttpBrokerEpochs, error::McpError, scope::validate_mcp_segment};
 
@@ -28,6 +40,28 @@ pub const DEFAULT_MAX_STEP_UP_ATTEMPTS: u32 = 1;
 
 /// Hard upper ceiling on automatic step-up / reauth retries per operation (`CS-37`).
 pub const HARD_MAX_STEP_UP_ATTEMPTS: u32 = 3;
+
+/// Upper bound (24 hours) applied to the Tokio timeout wrapping interactive consent (`CS-37`).
+const MAX_CONSENT_TIMER_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Clock abstraction supplying Unix timestamps (in milliseconds) for OAuth login TTL enforcement
+/// and access-token expiry computation.
+pub trait OAuthClock: Send + Sync {
+    /// Current Unix timestamp in milliseconds.
+    fn now_unix_ms(&self) -> u64;
+}
+
+/// Production [`OAuthClock`] backed by [`SystemTime::now`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemOAuthClock;
+
+impl OAuthClock for SystemOAuthClock {
+    fn now_unix_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+    }
+}
 
 /// Plan produced when an HTTP `401` / `403` `WWW-Authenticate` header requests
 /// `error="insufficient_scope"`.
@@ -113,6 +147,8 @@ pub enum StepUpReauthOutcome {
     Refreshed { handle: OAuthTokenHandle },
     /// Interactive PKCE re-login completed after a `401` challenge or failed refresh.
     Reauthenticated { handle: OAuthTokenHandle },
+    /// A concurrent caller already refreshed or stepped up the token while waiting on the auth lock.
+    Reused { handle: OAuthTokenHandle },
 }
 
 impl StepUpReauthOutcome {
@@ -121,7 +157,8 @@ impl StepUpReauthOutcome {
         match self {
             Self::SteppedUp { handle, .. }
             | Self::Refreshed { handle }
-            | Self::Reauthenticated { handle } => handle,
+            | Self::Reauthenticated { handle }
+            | Self::Reused { handle } => handle,
         }
     }
 }
@@ -130,6 +167,8 @@ impl StepUpReauthOutcome {
 #[derive(Debug, Clone)]
 pub struct McpOAuthCoordinatorConfig {
     pub server_id: String,
+    pub session_id: SessionId,
+    pub auth_domain: AuthorizationDomain,
     pub server_url: String,
     pub redirect_uri: String,
     pub client_id: Option<String>,
@@ -145,14 +184,19 @@ pub struct McpOAuthCoordinatorConfig {
 }
 
 impl McpOAuthCoordinatorConfig {
-    /// Create a fail-closed coordinator configuration with strict SSRF policy.
+    /// Create a fail-closed, session- and domain-scoped coordinator configuration with strict
+    /// SSRF defaults.
     pub fn new(
         server_id: impl Into<String>,
+        session_id: SessionId,
+        auth_domain: AuthorizationDomain,
         server_url: impl Into<String>,
         redirect_uri: impl Into<String>,
     ) -> Self {
         Self {
             server_id: server_id.into(),
+            session_id,
+            auth_domain,
             server_url: server_url.into(),
             redirect_uri: redirect_uri.into(),
             client_id: None,
@@ -169,20 +213,27 @@ impl McpOAuthCoordinatorConfig {
     }
 }
 
+struct CoordinatorAuthState {
+    handle: Option<OAuthTokenHandle>,
+    generation: u64,
+}
+
 /// Coordinates RFC 9728/8414 discovery, PKCE (`S256`) login, RFC 7591 DCR, proactive token
 /// refresh, and automatic `insufficient_scope` step-up reauthorization while keeping ALL raw
-/// secrets exclusively inside [`OAuthSecretBrokerStore`] (`R19`, `CS-34`, `CS-37`).
+/// secrets strictly isolated by `(SessionId, AuthorizationDomain, server_id)` inside
+/// [`OAuthSecretBrokerStore`] (`R19`, `CS-34`, `CS-37`).
 pub struct McpOAuthReauthCoordinator {
     config: McpOAuthCoordinatorConfig,
     broker: Arc<dyn HttpCredentialBroker>,
     secret_store: Arc<dyn OAuthSecretBrokerStore>,
     epochs: HttpBrokerEpochs,
-    current_handle: Mutex<Option<OAuthTokenHandle>>,
+    clock: Arc<dyn OAuthClock>,
+    auth_state: Mutex<CoordinatorAuthState>,
     auth_lock: Mutex<()>,
 }
 
 impl McpOAuthReauthCoordinator {
-    /// Construct a validated [`McpOAuthReauthCoordinator`].
+    /// Construct a validated [`McpOAuthReauthCoordinator`] using [`SystemOAuthClock`].
     pub fn new(
         config: McpOAuthCoordinatorConfig,
         broker: Arc<dyn HttpCredentialBroker>,
@@ -197,19 +248,32 @@ impl McpOAuthReauthCoordinator {
             broker,
             secret_store,
             epochs,
-            current_handle: Mutex::new(None),
+            clock: Arc::new(SystemOAuthClock),
+            auth_state: Mutex::new(CoordinatorAuthState {
+                handle: None,
+                generation: 0,
+            }),
             auth_lock: Mutex::new(()),
         })
     }
 
+    /// Override the [`OAuthClock`] used for login TTL enforcement and token expiry timestamps
+    /// (useful for deterministic testing).
+    pub fn with_clock(mut self, clock: Arc<dyn OAuthClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// Return the currently tracked non-secret [`OAuthTokenHandle`], if authenticated.
     pub async fn current_handle(&self) -> Option<OAuthTokenHandle> {
-        self.current_handle.lock().await.clone()
+        self.auth_state.lock().await.handle.clone()
     }
 
     /// Seed an existing broker-backed [`OAuthTokenHandle`] (e.g. restored from durable metadata).
     pub async fn set_handle(&self, handle: OAuthTokenHandle) {
-        *self.current_handle.lock().await = Some(handle);
+        let mut state = self.auth_state.lock().await;
+        state.handle = Some(handle);
+        state.generation = state.generation.saturating_add(1);
     }
 
     /// Run RFC 9728 + RFC 8414 / OIDC discovery for the configured MCP server, honoring any
@@ -242,12 +306,11 @@ impl McpOAuthReauthCoordinator {
     }
 
     /// Perform initial discovery + PKCE (`S256`) login (with optional RFC 7591 DCR) and store
-    /// the resulting tokens strictly behind opaque [`SecretHandleId`] handles.
+    /// the resulting tokens strictly behind session-scoped [`SecretHandleId`] handles.
     pub async fn authenticate(
         &self,
         consent: &dyn OAuthConsentHandler,
         extra_scopes: &[String],
-        now_unix_ms: u64,
     ) -> Result<OAuthTokenHandle, McpError> {
         let _guard = self.auth_lock.lock().await;
         let discovered = self.discover(&[]).await?;
@@ -258,17 +321,18 @@ impl McpOAuthReauthCoordinator {
         };
         let requested_scopes = merge_oauth_scopes(&[base_scopes, extra_scopes]);
         let handle = self
-            .run_pkce_login(&discovered, requested_scopes, consent, now_unix_ms)
+            .run_pkce_login(&discovered, requested_scopes, consent)
             .await?;
-        *self.current_handle.lock().await = Some(handle.clone());
+        self.store_handle(handle.clone()).await;
         Ok(handle)
     }
 
-    /// Ensure the current brokered token handle is fresh at `now_unix_ms`, proactively refreshing
-    /// via `refresh_token` when within `refresh_skew_ms`.
-    pub async fn ensure_fresh_token(&self, now_unix_ms: u64) -> Result<OAuthTokenHandle, McpError> {
+    /// Ensure the current brokered token handle is fresh according to this coordinator's clock,
+    /// proactively refreshing via `refresh_token` when within `refresh_skew_ms`.
+    pub async fn ensure_fresh_token(&self) -> Result<OAuthTokenHandle, McpError> {
         let _guard = self.auth_lock.lock().await;
-        let current = self.current_handle.lock().await.clone().ok_or_else(|| {
+        let now_unix_ms = self.clock.now_unix_ms();
+        let current = self.auth_state.lock().await.handle.clone().ok_or_else(|| {
             McpError::OAuth("no active OAuth token handle; authenticate first".to_owned())
         })?;
         if !current.needs_refresh_at(now_unix_ms, self.config.refresh_skew_ms) {
@@ -284,28 +348,80 @@ impl McpOAuthReauthCoordinator {
             now_unix_ms,
         )
         .await?;
-        *self.current_handle.lock().await = Some(refreshed.clone());
+        self.store_handle(refreshed.clone()).await;
         Ok(refreshed)
     }
 
-    /// Handle an HTTP `401` / `403` `WWW-Authenticate` challenge:
+    /// Handle an HTTP `401` / `403` `WWW-Authenticate` challenge per RFC 6750 §3.1:
+    /// - Rejects plain HTTP `403 Forbidden` lacking `error="insufficient_scope"` fail-closed.
+    /// - Coalesces concurrent reauth stampedes inside `auth_lock`, returning
+    ///   [`StepUpReauthOutcome::Reused`] if a concurrent caller already rotated/stepped up the
+    ///   token.
     /// - For `error="insufficient_scope"`, discovers metadata, unions existing + baseline +
     ///   challenged scopes, runs PKCE step-up reauth via `consent`, and rotates brokered secrets.
-    /// - Otherwise, attempts `refresh_token` first (when available), falling back to PKCE re-login.
+    /// - For HTTP `401`, attempts `refresh_token` first (when available), falling back to PKCE
+    ///   re-login.
     pub async fn handle_auth_challenge(
         &self,
+        status: u16,
         www_authenticate: &[String],
         consent: &dyn OAuthConsentHandler,
-        now_unix_ms: u64,
     ) -> Result<StepUpReauthOutcome, McpError> {
+        let observed_generation = self.auth_state.lock().await.generation;
+        self.handle_auth_challenge_with_generation(
+            status,
+            www_authenticate,
+            consent,
+            observed_generation,
+        )
+        .await
+    }
+
+    async fn handle_auth_challenge_with_generation(
+        &self,
+        status: u16,
+        www_authenticate: &[String],
+        consent: &dyn OAuthConsentHandler,
+        observed_generation: u64,
+    ) -> Result<StepUpReauthOutcome, McpError> {
+        let step_up_challenge = extract_insufficient_scope(www_authenticate);
+        if status == 403 && step_up_challenge.is_none() {
+            return Err(McpError::OAuth(
+                "HTTP 403 Forbidden without RFC 6750 insufficient_scope cannot trigger reauthorization"
+                    .to_owned(),
+            ));
+        }
+        if !matches!(status, 401 | 403) {
+            return Err(McpError::OAuth(format!(
+                "HTTP {status} is not a reauthorizable OAuth challenge"
+            )));
+        }
+
         let _guard = self.auth_lock.lock().await;
-        let existing = self.current_handle.lock().await.clone();
+        let (existing, current_generation) = {
+            let state = self.auth_state.lock().await;
+            (state.handle.clone(), state.generation)
+        };
 
         if let Some(step_up) = detect_step_up_reauth(
             www_authenticate,
             existing.as_ref(),
             &self.config.configured_scopes,
         ) {
+            if current_generation > observed_generation {
+                if let Some(ref current) = existing {
+                    let scopes_covered = step_up
+                        .requested_scopes
+                        .iter()
+                        .all(|req| current.granted_scopes.iter().any(|granted| granted == req));
+                    if scopes_covered {
+                        return Ok(StepUpReauthOutcome::Reused {
+                            handle: current.clone(),
+                        });
+                    }
+                }
+            }
+
             let discovered = self.discover(www_authenticate).await?;
             let existing_scopes = existing
                 .as_ref()
@@ -318,18 +434,26 @@ impl McpOAuthReauthCoordinator {
             let merged_scopes =
                 merge_oauth_scopes(&[existing_scopes, base_scopes, &step_up.requested_scopes]);
             let handle = self
-                .run_pkce_login(&discovered, merged_scopes, consent, now_unix_ms)
+                .run_pkce_login(&discovered, merged_scopes, consent)
                 .await?;
-            *self.current_handle.lock().await = Some(handle.clone());
+            self.store_handle(handle.clone()).await;
             return Ok(StepUpReauthOutcome::SteppedUp {
                 handle,
                 added_scopes: step_up.requested_scopes,
             });
         }
 
-        // Non-step-up 401/403: attempt brokered refresh first if we hold a refresh_token_handle.
+        // Non-step-up HTTP 401: if a concurrent caller already rotated or reauthenticated the
+        // token while we were awaiting the request or `auth_lock`, reuse that fresh handle.
+        if current_generation > observed_generation {
+            if let Some(current) = existing {
+                return Ok(StepUpReauthOutcome::Reused { handle: current });
+            }
+        }
+
         if let Some(ref current) = existing {
             if current.can_refresh() {
+                let now_unix_ms = self.clock.now_unix_ms();
                 if let Ok(refreshed) = refresh_oauth_token_handle(
                     current,
                     self.broker.as_ref(),
@@ -341,7 +465,7 @@ impl McpOAuthReauthCoordinator {
                 )
                 .await
                 {
-                    *self.current_handle.lock().await = Some(refreshed.clone());
+                    self.store_handle(refreshed.clone()).await;
                     return Ok(StepUpReauthOutcome::Refreshed { handle: refreshed });
                 }
             }
@@ -353,19 +477,20 @@ impl McpOAuthReauthCoordinator {
         } else {
             self.config.configured_scopes.clone()
         };
-        let handle = self
-            .run_pkce_login(&discovered, scopes, consent, now_unix_ms)
-            .await?;
-        *self.current_handle.lock().await = Some(handle.clone());
+        let handle = self.run_pkce_login(&discovered, scopes, consent).await?;
+        self.store_handle(handle.clone()).await;
         Ok(StepUpReauthOutcome::Reauthenticated { handle })
     }
 
-    /// Execute an MCP operation with automatic, bounded step-up reauthorization on
-    /// [`McpError::AuthChallenge`] (`401` / `403`, including `insufficient_scope`, `CS-37`).
+    /// Execute an MCP operation with automatic, bounded step-up reauthorization on reauthorizable
+    /// [`McpError::AuthChallenge`] responses (`401`, or `403` carrying RFC 6750 §3.1
+    /// `insufficient_scope`, `CS-37`).
+    ///
+    /// Plain HTTP `403 Forbidden` responses lacking `error="insufficient_scope"` fail immediately
+    /// without attempting token refresh or interactive re-login.
     pub async fn execute_with_step_up<T, F, Fut>(
         &self,
         consent: &dyn OAuthConsentHandler,
-        now_unix_ms: u64,
         mut operation: F,
     ) -> Result<T, McpError>
     where
@@ -378,12 +503,16 @@ impl McpOAuthReauthCoordinator {
             .min(HARD_MAX_STEP_UP_ATTEMPTS);
 
         for attempt in 0..=max_attempts {
-            let active_handle = self
-                .current_handle
-                .lock()
-                .await
-                .as_ref()
-                .map(|handle| handle.access_token_handle.clone());
+            let (active_handle, observed_generation) = {
+                let state = self.auth_state.lock().await;
+                (
+                    state
+                        .handle
+                        .as_ref()
+                        .map(|handle| handle.access_token_handle.clone()),
+                    state.generation,
+                )
+            };
 
             match operation(active_handle).await {
                 Ok(value) => return Ok(value),
@@ -392,7 +521,10 @@ impl McpOAuthReauthCoordinator {
                     www_authenticate,
                     detail,
                 }) => {
-                    if attempt >= max_attempts {
+                    let is_reauthorizable = status == 401
+                        || (status == 403
+                            && extract_insufficient_scope(&www_authenticate).is_some());
+                    if !is_reauthorizable || attempt >= max_attempts {
                         return Err(McpError::AuthChallenge {
                             status,
                             www_authenticate,
@@ -400,7 +532,12 @@ impl McpOAuthReauthCoordinator {
                         });
                     }
                     let _ = self
-                        .handle_auth_challenge(&www_authenticate, consent, now_unix_ms)
+                        .handle_auth_challenge_with_generation(
+                            status,
+                            &www_authenticate,
+                            consent,
+                            observed_generation,
+                        )
                         .await?;
                 }
                 Err(other) => return Err(other),
@@ -412,10 +549,15 @@ impl McpOAuthReauthCoordinator {
         ))
     }
 
-    /// Remove all brokered secret handles associated with the current grant and clear state.
+    /// Remove all session- and domain-scoped brokered secret handles associated with this
+    /// coordinator and clear its active grant state.
     pub async fn logout(&self) -> Result<(), McpError> {
         let _guard = self.auth_lock.lock().await;
-        let removed = self.current_handle.lock().await.take();
+        let removed = {
+            let mut state = self.auth_state.lock().await;
+            state.generation = state.generation.saturating_add(1);
+            state.handle.take()
+        };
         if let Some(handle) = removed {
             self.secret_store
                 .remove_secret(&handle.access_token_handle)
@@ -427,7 +569,37 @@ impl McpOAuthReauthCoordinator {
                 self.secret_store.remove_secret(secret).await?;
             }
         }
+        // Defensively scrub session-scoped derived handles even if a prior re-login omitted a
+        // refresh token or no handle was cached in memory.
+        let derived_access = oauth_access_token_handle(
+            self.config.session_id,
+            &self.config.auth_domain,
+            &self.config.server_id,
+        )?;
+        self.secret_store.remove_secret(&derived_access).await?;
+        let derived_refresh = oauth_refresh_token_handle(
+            self.config.session_id,
+            &self.config.auth_domain,
+            &self.config.server_id,
+        )?;
+        self.secret_store.remove_secret(&derived_refresh).await?;
+        let derived_client_secret = oauth_client_secret_handle(
+            self.config.session_id,
+            &self.config.auth_domain,
+            &self.config.server_id,
+        )?;
+        if self.config.client_secret_handle.as_ref() != Some(&derived_client_secret) {
+            self.secret_store
+                .remove_secret(&derived_client_secret)
+                .await?;
+        }
         Ok(())
+    }
+
+    async fn store_handle(&self, handle: OAuthTokenHandle) {
+        let mut state = self.auth_state.lock().await;
+        state.handle = Some(handle);
+        state.generation = state.generation.saturating_add(1);
     }
 
     async fn run_pkce_login(
@@ -435,18 +607,35 @@ impl McpOAuthReauthCoordinator {
         discovered: &OAuthDiscoveryResult,
         scopes: Vec<String>,
         consent: &dyn OAuthConsentHandler,
-        now_unix_ms: u64,
     ) -> Result<OAuthTokenHandle, McpError> {
-        let existing = self.current_handle.lock().await.clone();
-        let client_id = self
-            .config
-            .client_id
-            .clone()
-            .or_else(|| existing.as_ref().and_then(|item| item.client_id.clone()));
+        let existing = self.auth_state.lock().await.handle.clone();
+        let reuse_existing_client = existing
+            .as_ref()
+            .is_some_and(|prev| same_authorization_server(prev, &discovered.authorization_server));
+
+        if existing.is_some()
+            && !reuse_existing_client
+            && self.config.client_secret_handle.is_some()
+        {
+            return Err(McpError::OAuth(
+                "authorization server changed; refusing to send configured client_secret to a different authorization server"
+                    .to_owned(),
+            ));
+        }
+
+        let client_id = self.config.client_id.clone().or_else(|| {
+            reuse_existing_client
+                .then(|| existing.as_ref().and_then(|item| item.client_id.clone()))
+                .flatten()
+        });
         let client_secret_handle = self.config.client_secret_handle.clone().or_else(|| {
-            existing
-                .as_ref()
-                .and_then(|item| item.client_secret_handle.clone())
+            reuse_existing_client
+                .then(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|item| item.client_secret_handle.clone())
+                })
+                .flatten()
         });
 
         let mut login_cfg = OAuthLoginConfig::new(
@@ -454,6 +643,7 @@ impl McpOAuthReauthCoordinator {
             &discovered.authorization_server.token_endpoint,
             &self.config.redirect_uri,
         );
+        login_cfg.issuer = Some(discovered.authorization_server.issuer.clone());
         login_cfg.registration_endpoint = discovered
             .authorization_server
             .registration_endpoint
@@ -469,23 +659,95 @@ impl McpOAuthReauthCoordinator {
         login_cfg.timeout = self.config.timeout;
         login_cfg.login_ttl_ms = self.config.login_ttl_ms;
 
-        let mut flow = McpOAuthLoginFlow::new(&self.config.server_id, login_cfg)?;
+        let mut flow = McpOAuthLoginFlow::new(
+            &self.config.server_id,
+            self.config.session_id,
+            self.config.auth_domain.clone(),
+            login_cfg,
+        )?;
+
+        let begin_instant = tokio::time::Instant::now();
+        let begin_unix_ms = self.clock.now_unix_ms();
         let prompt = flow
             .begin(
                 self.broker.as_ref(),
                 self.secret_store.as_ref(),
                 self.epochs,
-                now_unix_ms,
+                begin_unix_ms,
             )
             .await?;
-        let callback = consent.authorize(&prompt).await?;
-        flow.complete_callback(
-            &callback,
-            self.broker.as_ref(),
-            self.secret_store.as_ref(),
-            self.epochs,
-            now_unix_ms,
-        )
-        .await
+
+        let consent_timeout = Duration::from_millis(
+            self.config
+                .login_ttl_ms
+                .min(MAX_CONSENT_TIMER_MS)
+                .saturating_add(1),
+        );
+        let callback = match tokio::time::timeout(consent_timeout, consent.authorize(&prompt)).await
+        {
+            Ok(Ok(code)) => code,
+            Ok(Err(err)) => {
+                flow.cancel(err.to_string());
+                return Err(err);
+            }
+            Err(_elapsed) => {
+                let reason = "OAuth PKCE login flow expired before callback arrived".to_owned();
+                flow.cancel(reason.clone());
+                return Err(McpError::OAuth(reason));
+            }
+        };
+
+        let elapsed_ms = u64::try_from(begin_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let complete_unix_ms = self
+            .clock
+            .now_unix_ms()
+            .max(begin_unix_ms.saturating_add(elapsed_ms));
+        let token_handle = flow
+            .complete_callback(
+                &callback,
+                self.broker.as_ref(),
+                self.secret_store.as_ref(),
+                self.epochs,
+                complete_unix_ms,
+            )
+            .await?;
+
+        // If switching away from an earlier AS left a prior DCR client_secret unused, scrub it.
+        if let Some(prev_secret) = existing
+            .as_ref()
+            .and_then(|prev| prev.client_secret_handle.as_ref())
+        {
+            if token_handle.client_secret_handle.as_ref() != Some(prev_secret)
+                && self.config.client_secret_handle.as_ref() != Some(prev_secret)
+            {
+                self.secret_store.remove_secret(prev_secret).await?;
+            }
+        }
+
+        Ok(token_handle)
+    }
+}
+
+fn same_authorization_server(
+    existing: &OAuthTokenHandle,
+    discovered: &AuthorizationServerMetadata,
+) -> bool {
+    if existing.token_endpoint != discovered.token_endpoint
+        || existing.authorization_endpoint != discovered.authorization_endpoint
+    {
+        return false;
+    }
+    if let Some(existing_issuer) = existing.issuer.as_deref() {
+        let norm_existing = normalize_issuer_url(existing_issuer);
+        let norm_discovered = normalize_issuer_url(&discovered.issuer);
+        norm_existing.is_some() && norm_existing == norm_discovered
+    } else {
+        let Ok(token_url) = Url::parse(&existing.token_endpoint) else {
+            return false;
+        };
+        let Ok(issuer_url) = Url::parse(&discovered.issuer) else {
+            return false;
+        };
+        token_url.origin() == issuer_url.origin()
     }
 }

@@ -8,6 +8,7 @@ mod dcr;
 mod discovery;
 mod pkce;
 mod reauth;
+mod token_exchange;
 mod url_guard;
 
 pub use self::{
@@ -36,8 +37,8 @@ pub use self::{
     },
     reauth::{
         DEFAULT_MAX_STEP_UP_ATTEMPTS, HARD_MAX_STEP_UP_ATTEMPTS, McpOAuthCoordinatorConfig,
-        McpOAuthReauthCoordinator, OAuthConsentHandler, StepUpReauthOutcome, StepUpReauthPlan,
-        detect_step_up_reauth, merge_oauth_scopes,
+        McpOAuthReauthCoordinator, OAuthClock, OAuthConsentHandler, StepUpReauthOutcome,
+        StepUpReauthPlan, SystemOAuthClock, detect_step_up_reauth, merge_oauth_scopes,
     },
     url_guard::{
         MAX_OAUTH_URL_BYTES, OAuthUrlPolicy, normalize_issuer_url, validate_oauth_redirect_uri,

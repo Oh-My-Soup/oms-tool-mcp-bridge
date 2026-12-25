@@ -19,7 +19,9 @@ use super::{
     roots::METHOD_NOT_FOUND,
     sse_framing::find_header_case_insensitive,
 };
-use crate::{error::McpError, resource_uri::normalize_resource_uri};
+use crate::{
+    error::McpError, oauth::extract_insufficient_scope, resource_uri::normalize_resource_uri,
+};
 
 pub(super) async fn list_all_resources<Answer>(
     request: impl FnMut(Value) -> Answer,
@@ -127,7 +129,11 @@ where
     parse_prompt_result(raw, max_media_bytes)
 }
 
-/// Build an [`McpError::AuthChallenge`] when an HTTP transport receives status `401` or `403`.
+/// Build an [`McpError::AuthChallenge`] when an HTTP transport receives status `401` or an
+/// RFC 6750 §3.1 HTTP `403` carrying `WWW-Authenticate: Bearer error="insufficient_scope"`.
+///
+/// Plain HTTP `403 Forbidden` responses without `insufficient_scope` are surfaced as regular
+/// [`McpError::HttpBroker`] denials rather than reauthorizable OAuth challenges.
 pub(super) fn http_status_error(
     status: u16,
     headers: &BTreeMap<String, String>,
@@ -143,11 +149,13 @@ pub(super) fn http_status_error(
                 }
             }
         }
-        return McpError::AuthChallenge {
-            status,
-            www_authenticate,
-            detail,
-        };
+        if status == 401 || extract_insufficient_scope(&www_authenticate).is_some() {
+            return McpError::AuthChallenge {
+                status,
+                www_authenticate,
+                detail,
+            };
+        }
     }
     McpError::HttpBroker(detail)
 }

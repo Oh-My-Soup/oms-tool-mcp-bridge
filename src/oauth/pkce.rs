@@ -2,26 +2,27 @@
 //! registration, callback parsing, and brokered `refresh_token` rotation (`CS-34`, `CS-36`,
 //! `CS-37`, `R19`).
 
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{fmt, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use oms_contracts::{HttpBrokerRequest, SecretHandleId};
+use oms_contracts::{AuthorizationDomain, SecretHandleId, SessionId};
 use oms_sdk::HttpCredentialBroker;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::{Url, form_urlencoded};
+use zeroize::Zeroize;
 
+pub use super::token_exchange::refresh_oauth_token_handle;
 use super::{
     credentials::{
-        OAuthSecretBrokerStore, OAuthTokenHandle, RedactedSecret, oauth_access_token_handle,
-        oauth_client_secret_handle, oauth_refresh_token_handle,
+        OAuthSecretBrokerStore, OAuthTokenHandle, RedactedSecret, constant_time_eq,
+        oauth_access_token_handle, oauth_client_secret_handle, oauth_refresh_token_handle,
     },
     dcr::{DynamicClientRegistrationRequest, register_dynamic_client},
-    discovery::parse_scope_list,
-    url_guard::{
-        OAuthUrlPolicy, validate_oauth_redirect_uri, validate_oauth_url,
-        verify_response_redirect_safety,
+    token_exchange::{
+        ZeroizeBytes, estimate_encoded_form_capacity, filter_resource_indicator,
+        post_token_request, sanitize_short_diagnostic,
     },
+    url_guard::{OAuthUrlPolicy, validate_oauth_redirect_uri, validate_oauth_url},
 };
 use crate::{client::HttpBrokerEpochs, error::McpError, scope::validate_mcp_segment};
 
@@ -32,7 +33,7 @@ pub const DEFAULT_OAUTH_LOGIN_TTL_MS: u64 = 5 * 60 * 1000;
 pub const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Default inferred access-token lifetime in seconds when the token server omits `expires_in`.
-const DEFAULT_INFERRED_EXPIRES_IN_SECS: u64 = 3600;
+pub(super) const DEFAULT_INFERRED_EXPIRES_IN_SECS: u64 = 3600;
 
 /// Default HTTP timeout for token exchange, token refresh, and DCR requests.
 pub const DEFAULT_OAUTH_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -70,15 +71,16 @@ impl PkcePair {
         getrandom::fill(&mut entropy)
             .map_err(|err| McpError::OAuth(format!("OS CSPRNG failure generating PKCE: {err}")))?;
         let verifier = URL_SAFE_NO_PAD.encode(entropy);
-        entropy.fill(0);
+        entropy.zeroize();
         Self::from_verifier(verifier)
     }
 
     /// Construct a PKCE (`S256`) pair from an explicit RFC 7636 verifier string (`43..=128`
     /// unreserved ASCII characters `[A-Za-z0-9\-._~]`).
     pub fn from_verifier(raw_verifier: impl Into<String>) -> Result<Self, McpError> {
-        let verifier_str = raw_verifier.into();
+        let mut verifier_str = raw_verifier.into();
         if !(43..=128).contains(&verifier_str.len()) {
+            verifier_str.zeroize();
             return Err(McpError::OAuth(
                 "PKCE code_verifier must be between 43 and 128 characters".to_owned(),
             ));
@@ -87,6 +89,7 @@ impl PkcePair {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'))
         {
+            verifier_str.zeroize();
             return Err(McpError::OAuth(
                 "PKCE code_verifier contains invalid characters (RFC 7636 §4.1)".to_owned(),
             ));
@@ -122,13 +125,14 @@ pub fn generate_oauth_state() -> Result<String, McpError> {
     getrandom::fill(&mut entropy)
         .map_err(|err| McpError::OAuth(format!("OS CSPRNG failure generating state: {err}")))?;
     let state = URL_SAFE_NO_PAD.encode(entropy);
-    entropy.fill(0);
+    entropy.zeroize();
     Ok(state)
 }
 
 /// Configuration for a single [`McpOAuthLoginFlow`] PKCE (`S256`) session.
 #[derive(Debug, Clone)]
 pub struct OAuthLoginConfig {
+    pub issuer: Option<String>,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub registration_endpoint: Option<String>,
@@ -153,6 +157,7 @@ impl OAuthLoginConfig {
         redirect_uri: impl Into<String>,
     ) -> Self {
         Self {
+            issuer: None,
             authorization_endpoint: authorization_endpoint.into(),
             token_endpoint: token_endpoint.into(),
             registration_endpoint: None,
@@ -220,6 +225,9 @@ pub fn parse_oauth_callback_url(raw_callback_url: &str) -> Result<OAuthCallbackC
     }
 
     if let Some(err_code) = error {
+        if let Some(ref mut raw_code) = code {
+            raw_code.zeroize();
+        }
         let desc = error_description
             .as_deref()
             .map(sanitize_short_diagnostic)
@@ -231,12 +239,17 @@ pub fn parse_oauth_callback_url(raw_callback_url: &str) -> Result<OAuthCallbackC
         }));
     }
 
+    let Some(raw_state) = state.filter(|val| !val.is_empty()) else {
+        if let Some(ref mut raw_code) = code {
+            raw_code.zeroize();
+        }
+        return Err(McpError::OAuth(
+            "OAuth callback missing CSRF `state`".to_owned(),
+        ));
+    };
     let raw_code = code
         .filter(|val| !val.is_empty())
         .ok_or_else(|| McpError::OAuth("OAuth callback missing authorization `code`".to_owned()))?;
-    let raw_state = state
-        .filter(|val| !val.is_empty())
-        .ok_or_else(|| McpError::OAuth("OAuth callback missing CSRF `state`".to_owned()))?;
 
     Ok(OAuthCallbackCode {
         code: RedactedSecret::new(raw_code)?,
@@ -274,9 +287,11 @@ struct PendingPkceSession {
 
 /// Explicit PKCE (`S256`) OAuth 2.0 / OIDC login flow state machine with RFC 7591 dynamic client
 /// registration, constant-time CSRF `state` verification, replay-proof one-shot verifier
-/// consumption, and brokered [`SecretHandleId`] storage (`R19`, `CS-34`).
+/// consumption, and session-scoped brokered [`SecretHandleId`] storage (`R19`, `CS-34`).
 pub struct McpOAuthLoginFlow {
     server_id: String,
+    session_id: SessionId,
+    auth_domain: AuthorizationDomain,
     config: OAuthLoginConfig,
     state: OAuthLoginState,
     pending: Option<PendingPkceSession>,
@@ -287,6 +302,8 @@ impl fmt::Debug for McpOAuthLoginFlow {
         formatter
             .debug_struct("McpOAuthLoginFlow")
             .field("server_id", &self.server_id)
+            .field("session_id", &self.session_id)
+            .field("auth_domain", &self.auth_domain)
             .field("state", &self.state)
             .field("has_pending_pkce", &self.pending.is_some())
             .finish_non_exhaustive()
@@ -294,10 +311,19 @@ impl fmt::Debug for McpOAuthLoginFlow {
 }
 
 impl McpOAuthLoginFlow {
-    /// Construct a fresh PKCE login flow state machine in [`OAuthLoginState::Initialized`].
-    pub fn new(server_id: impl Into<String>, config: OAuthLoginConfig) -> Result<Self, McpError> {
+    /// Construct a fresh session- and domain-scoped PKCE login flow state machine in
+    /// [`OAuthLoginState::Initialized`].
+    pub fn new(
+        server_id: impl Into<String>,
+        session_id: SessionId,
+        auth_domain: AuthorizationDomain,
+        config: OAuthLoginConfig,
+    ) -> Result<Self, McpError> {
         let server_id = server_id.into();
         validate_mcp_segment("server_id", &server_id)?;
+        if let Some(ref issuer) = config.issuer {
+            let _ = validate_oauth_url(issuer, &config.url_policy)?;
+        }
         let _ = validate_oauth_url(&config.authorization_endpoint, &config.url_policy)?;
         let _ = validate_oauth_url(&config.token_endpoint, &config.url_policy)?;
         if let Some(ref reg_ep) = config.registration_endpoint {
@@ -310,6 +336,8 @@ impl McpOAuthLoginFlow {
 
         Ok(Self {
             server_id,
+            session_id,
+            auth_domain,
             config,
             state: OAuthLoginState::Initialized,
             pending: None,
@@ -370,7 +398,11 @@ impl McpOAuthLoginFlow {
                 };
                 client_id = Some(registered.client_id);
                 if let Some(secret) = registered.client_secret {
-                    let handle = oauth_client_secret_handle(&self.server_id)?;
+                    let handle = oauth_client_secret_handle(
+                        self.session_id,
+                        &self.auth_domain,
+                        &self.server_id,
+                    )?;
                     secret_store.put_secret(&handle, secret).await?;
                     client_secret_handle = Some(handle);
                 }
@@ -485,7 +517,26 @@ impl McpOAuthLoginFlow {
             None => None,
         };
 
-        let mut form = form_urlencoded::Serializer::new(String::new());
+        // Pre-size the form buffer to avoid reallocations that could leave secret copies on the heap.
+        let form_cap = estimate_encoded_form_capacity(&[
+            ("grant_type", "authorization_code"),
+            ("code", callback.code.expose()),
+            ("redirect_uri", &self.config.redirect_uri),
+            ("code_verifier", pending.pkce.verifier().expose()),
+            (
+                "client_id",
+                pending.client_id.as_deref().unwrap_or_default(),
+            ),
+            (
+                "client_secret",
+                client_secret.as_ref().map_or("", RedactedSecret::expose),
+            ),
+            (
+                "resource",
+                pending.effective_resource.as_deref().unwrap_or_default(),
+            ),
+        ]);
+        let mut form = form_urlencoded::Serializer::new(String::with_capacity(form_cap));
         form.append_pair("grant_type", "authorization_code");
         form.append_pair("code", callback.code.expose());
         form.append_pair("redirect_uri", &self.config.redirect_uri);
@@ -499,7 +550,7 @@ impl McpOAuthLoginFlow {
         if let Some(ref resource) = pending.effective_resource {
             form.append_pair("resource", resource);
         }
-        let body = form.finish().into_bytes();
+        let body = ZeroizeBytes(form.finish().into_bytes());
 
         let token_resp = match post_token_request(
             broker,
@@ -521,16 +572,23 @@ impl McpOAuthLoginFlow {
             }
         };
 
-        let access_handle = oauth_access_token_handle(&self.server_id)?;
+        let access_handle =
+            oauth_access_token_handle(self.session_id, &self.auth_domain, &self.server_id)?;
         secret_store
             .put_secret(&access_handle, token_resp.access_token)
             .await?;
 
+        let refresh_handle_id =
+            oauth_refresh_token_handle(self.session_id, &self.auth_domain, &self.server_id)?;
         let refresh_handle = if let Some(refresh_secret) = token_resp.refresh_token {
-            let handle = oauth_refresh_token_handle(&self.server_id)?;
-            secret_store.put_secret(&handle, refresh_secret).await?;
-            Some(handle)
+            secret_store
+                .put_secret(&refresh_handle_id, refresh_secret)
+                .await?;
+            Some(refresh_handle_id)
         } else {
+            // Re-login omitting `refresh_token` must scrub any prior stored refresh token so it
+            // cannot remain orphaned in `secret_store` even after logout.
+            secret_store.remove_secret(&refresh_handle_id).await?;
             None
         };
 
@@ -545,6 +603,7 @@ impl McpOAuthLoginFlow {
             refresh_token_handle: refresh_handle,
             client_secret_handle: pending.client_secret_handle,
             client_id: pending.client_id,
+            issuer: self.config.issuer.clone(),
             token_endpoint: self.config.token_endpoint.clone(),
             authorization_endpoint: self.config.authorization_endpoint.clone(),
             resource: pending.effective_resource,
@@ -567,264 +626,6 @@ impl McpOAuthLoginFlow {
             reason: reason.into(),
         };
     }
-}
-
-/// Refresh an existing brokered [`OAuthTokenHandle`] via the OAuth 2.0 `refresh_token` grant,
-/// rotating the stored access token (and optional rotated refresh token) strictly inside
-/// `secret_store` (`R19`, `CS-34`, `CS-36`).
-pub async fn refresh_oauth_token_handle(
-    current: &OAuthTokenHandle,
-    broker: &dyn HttpCredentialBroker,
-    secret_store: &dyn OAuthSecretBrokerStore,
-    epochs: HttpBrokerEpochs,
-    policy: &OAuthUrlPolicy,
-    timeout: Duration,
-    now_unix_ms: u64,
-) -> Result<OAuthTokenHandle, McpError> {
-    let refresh_handle = current.refresh_token_handle.as_ref().ok_or_else(|| {
-        McpError::OAuth("OAuth token handle has no refresh_token_handle".to_owned())
-    })?;
-    let refresh_secret = secret_store
-        .get_secret(refresh_handle)
-        .await?
-        .ok_or_else(|| {
-            McpError::OAuth("refresh token secret missing from credential broker".to_owned())
-        })?;
-    let client_secret = match &current.client_secret_handle {
-        Some(handle) => secret_store.get_secret(handle).await?,
-        None => None,
-    };
-
-    let token_url = validate_oauth_url(&current.token_endpoint, policy)?;
-    let filter_anchor = if current.authorization_endpoint.is_empty() {
-        current.token_endpoint.as_str()
-    } else {
-        current.authorization_endpoint.as_str()
-    };
-    let effective_resource = filter_resource_indicator(
-        current.resource.as_deref(),
-        filter_anchor,
-        current.resource_is_fallback,
-    );
-
-    let mut form = form_urlencoded::Serializer::new(String::new());
-    form.append_pair("grant_type", "refresh_token");
-    form.append_pair("refresh_token", refresh_secret.expose());
-    if let Some(ref cid) = current.client_id {
-        if !cid.trim().is_empty() {
-            form.append_pair("client_id", cid.trim());
-        }
-    }
-    if let Some(ref secret) = client_secret {
-        form.append_pair("client_secret", secret.expose());
-    }
-    if let Some(ref resource) = effective_resource {
-        form.append_pair("resource", resource);
-    }
-    if !current.granted_scopes.is_empty() {
-        form.append_pair("scope", &current.granted_scopes.join(" "));
-    }
-    let body = form.finish().into_bytes();
-
-    let token_resp = post_token_request(
-        broker,
-        &token_url,
-        body,
-        epochs,
-        policy,
-        timeout,
-        now_unix_ms,
-    )
-    .await?;
-
-    secret_store
-        .put_secret(&current.access_token_handle, token_resp.access_token)
-        .await?;
-    if let Some(rotated_refresh) = token_resp.refresh_token {
-        secret_store
-            .put_secret(refresh_handle, rotated_refresh)
-            .await?;
-    }
-
-    let granted_scopes = if token_resp.granted_scopes.is_empty() {
-        current.granted_scopes.clone()
-    } else {
-        token_resp.granted_scopes
-    };
-
-    Ok(OAuthTokenHandle {
-        access_token_handle: current.access_token_handle.clone(),
-        refresh_token_handle: Some(refresh_handle.clone()),
-        client_secret_handle: current.client_secret_handle.clone(),
-        client_id: current.client_id.clone(),
-        token_endpoint: current.token_endpoint.clone(),
-        authorization_endpoint: current.authorization_endpoint.clone(),
-        resource: current.resource.clone(),
-        resource_is_fallback: current.resource_is_fallback,
-        granted_scopes,
-        expires_at_unix_ms: token_resp.expires_at_unix_ms,
-        expires_inferred: token_resp.expires_inferred,
-    })
-}
-
-struct ParsedTokenResponse {
-    access_token: RedactedSecret,
-    refresh_token: Option<RedactedSecret>,
-    expires_at_unix_ms: u64,
-    expires_inferred: bool,
-    granted_scopes: Vec<String>,
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "timeout milliseconds are strictly bounded far below u64::MAX"
-)]
-async fn post_token_request(
-    broker: &dyn HttpCredentialBroker,
-    token_url: &Url,
-    body: Vec<u8>,
-    epochs: HttpBrokerEpochs,
-    policy: &OAuthUrlPolicy,
-    timeout: Duration,
-    now_unix_ms: u64,
-) -> Result<ParsedTokenResponse, McpError> {
-    let mut headers = BTreeMap::new();
-    headers.insert(
-        "content-type".to_owned(),
-        "application/x-www-form-urlencoded".to_owned(),
-    );
-    headers.insert("accept".to_owned(), "application/json".to_owned());
-
-    let req = HttpBrokerRequest {
-        method: "POST".to_owned(),
-        url: token_url.to_string(),
-        headers,
-        body,
-        secret_handle: None,
-        credential_header: None,
-        credential_prefix: None,
-        credential_scope: None,
-        redirect_policy: policy.redirect_policy.clone(),
-        timeout_ms: timeout.as_millis() as u64,
-        lease_epoch: epochs.lease_epoch,
-        policy_epoch: epochs.policy_epoch,
-        capability_epoch: epochs.capability_epoch,
-    };
-
-    let resp = broker
-        .execute_http(req)
-        .await
-        .map_err(|err| McpError::OAuth(format!("OAuth token request failed: {err}")))?;
-    verify_response_redirect_safety(token_url, &resp, policy)?;
-
-    if resp.body.len() > MAX_OAUTH_TOKEN_RESPONSE_BYTES {
-        return Err(McpError::PayloadTooLarge {
-            max_bytes: MAX_OAUTH_TOKEN_RESPONSE_BYTES,
-            actual_bytes: resp.body.len(),
-        });
-    }
-
-    if !(200..300).contains(&resp.status) {
-        let error_code = extract_safe_oauth_error_code(&resp.body);
-        return Err(McpError::OAuth(format!(
-            "OAuth token endpoint returned HTTP {}{}",
-            resp.status,
-            error_code.map_or_else(String::new, |code| format!(" ({code})"))
-        )));
-    }
-
-    let payload: Value = serde_json::from_slice(&resp.body)
-        .map_err(|err| McpError::OAuth(format!("invalid JSON from OAuth token endpoint: {err}")))?;
-
-    let raw_access = payload
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|val| !val.is_empty());
-    let Some(access_str) = raw_access else {
-        let error_code = payload
-            .get("error")
-            .and_then(Value::as_str)
-            .map(sanitize_short_diagnostic)
-            .filter(|val| !val.is_empty());
-        return Err(McpError::OAuth(match error_code {
-            Some(code) => format!("OAuth token response missing access_token ({code})"),
-            None => "OAuth token response missing access_token".to_owned(),
-        }));
-    };
-
-    let access_token = RedactedSecret::new(access_str)?;
-    let refresh_token = match payload
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .filter(|val| !val.is_empty())
-    {
-        Some(raw) => Some(RedactedSecret::new(raw)?),
-        None => None,
-    };
-
-    let (expires_in_secs, expires_inferred) =
-        match payload.get("expires_in").and_then(Value::as_u64) {
-            Some(secs) => (secs, false),
-            None => (DEFAULT_INFERRED_EXPIRES_IN_SECS, true),
-        };
-    let expires_at_unix_ms = now_unix_ms.saturating_add(expires_in_secs.saturating_mul(1000));
-    let granted_scopes = payload
-        .get("scope")
-        .and_then(Value::as_str)
-        .map_or_default(parse_scope_list);
-
-    Ok(ParsedTokenResponse {
-        access_token,
-        refresh_token,
-        expires_at_unix_ms,
-        expires_inferred,
-        granted_scopes,
-    })
-}
-
-fn filter_resource_indicator(
-    resource: Option<&str>,
-    auth_server_url: &str,
-    strip_same_origin: bool,
-) -> Option<String> {
-    let raw = resource?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if strip_same_origin {
-        if let (Ok(res_url), Ok(as_url)) = (Url::parse(raw), Url::parse(auth_server_url)) {
-            if res_url.origin() == as_url.origin() {
-                return None;
-            }
-        }
-    }
-    Some(raw.to_owned())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&lhs, &rhs) in left.iter().zip(right.iter()) {
-        diff |= lhs ^ rhs;
-    }
-    diff == 0
-}
-
-pub(super) fn extract_safe_oauth_error_code(body: &[u8]) -> Option<String> {
-    let parsed: Value = serde_json::from_slice(body).ok()?;
-    let code = parsed.get("error").and_then(Value::as_str)?;
-    let sanitized = sanitize_short_diagnostic(code);
-    (!sanitized.is_empty()).then_some(sanitized)
-}
-
-fn sanitize_short_diagnostic(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .take(96)
-        .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
-        .collect()
 }
 
 #[cfg(test)]
