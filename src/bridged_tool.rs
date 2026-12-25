@@ -1,8 +1,8 @@
-//! Exposes MCP server tools as OMS Slot 3 [`Tool`] adapters and manages live catalog refreshes
-//! on `notifications/tools/list_changed`.
+//! Exposes MCP server tools as OMS Slot 3 [`Tool`] adapters and supports catalog refreshes
+//! when `notifications/tools/list_changed` is observed.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -10,7 +10,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{ContentBlock, ToolDescriptor, ToolInvocation, ToolOutput};
+use oms_contracts::{
+    BlobRef, ContentBlock, ToolArtifact, ToolDescriptor, ToolInvocation, ToolOutput,
+};
 use oms_provider_support::media::InMemoryImagePayloadResolver;
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use tokio::sync::Mutex;
@@ -120,14 +122,58 @@ impl Tool for McpBridgedTool {
             .await
             .map_err(SdkError::from)?;
 
-        if let Some(resolver) = &self.image_resolver {
+        let stored_refs: HashSet<BlobRef> = if let Some(resolver) = &self.image_resolver {
             let mut guard = resolver
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             result.populate_image_resolver(&mut guard);
-        }
+            result
+                .media_payloads
+                .iter()
+                .map(|payload| payload.blob_ref.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
-        let content_blocks = if result.content.is_empty() {
+        let mapped_blocks: Vec<ContentBlock> = result
+            .content
+            .into_iter()
+            .map(|block| match block {
+                ContentBlock::ImageRef {
+                    ref blob_ref,
+                    ref media_type,
+                } if !stored_refs.contains(blob_ref) => ContentBlock::Text {
+                    text: format!(
+                        "[MCP image ({media_type}) omitted: no blob store is attached to this session]"
+                    ),
+                },
+                ContentBlock::ArtifactRef {
+                    ref blob_ref,
+                    ref media_type,
+                    ref label,
+                } if !stored_refs.contains(blob_ref) => {
+                    let desc = match label {
+                        Some(name) => format!("{name}, {media_type}"),
+                        None => media_type.clone(),
+                    };
+                    ContentBlock::Text {
+                        text: format!(
+                            "[MCP media artifact ({desc}) omitted: no blob store is attached to this session]"
+                        ),
+                    }
+                }
+                other => other,
+            })
+            .collect();
+
+        let artifacts: Vec<ToolArtifact> = result
+            .artifacts
+            .into_iter()
+            .filter(|artifact| stored_refs.contains(&artifact.blob_ref))
+            .collect();
+
+        let content_blocks = if mapped_blocks.is_empty() {
             vec![ContentBlock::Text {
                 text: if result.is_error {
                     "MCP tool returned error without content".to_owned()
@@ -136,7 +182,7 @@ impl Tool for McpBridgedTool {
                 },
             }]
         } else {
-            result.content
+            mapped_blocks
         };
 
         let mut details = serde_json::Map::new();
@@ -161,14 +207,16 @@ impl Tool for McpBridgedTool {
             content_blocks,
             details_json: serde_json::Value::Object(details),
             is_error: result.is_error,
-            artifacts: result.artifacts,
+            artifacts,
         })
     }
 }
 
-/// Live session-isolated catalog of [`McpBridgedTool`] adapters backed by an
-/// [`McpTransportClient`] that refreshes automatically when `notifications/tools/list_changed`
-/// advances the client's revision counter.
+/// Session-isolated catalog of [`McpBridgedTool`] adapters backed by an [`McpTransportClient`].
+///
+/// Callers invoke [`Self::refresh_if_changed`] (or [`Self::refresh`]) to synchronize tools after
+/// a transport observes `notifications/tools/list_changed` (on stdio, notifications arrive while
+/// requests are active; on legacy SSE, they arrive on the GET event stream).
 pub struct McpBridgedCatalog {
     client: Arc<dyn McpTransportClient>,
     image_resolver: Option<SharedImageResolver>,

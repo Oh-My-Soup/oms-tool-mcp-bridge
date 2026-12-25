@@ -5,11 +5,7 @@ edition = "2021"
 rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/Oh-My-Soup/oms-tool-mcp-bridge"
-description = "Confined MCP client library and standalone RPC tool binary for OMS"
-
-[[bin]]
-name = "oms-tool-mcp-bridge"
-path = "src/main.rs"
+description = "Model Context Protocol (MCP) client library that bridges server tools into OMS"
 
 [[bin]]
 name = "oms_mock_mcp_server"
