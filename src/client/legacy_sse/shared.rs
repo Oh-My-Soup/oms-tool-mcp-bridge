@@ -9,7 +9,7 @@ use std::{
 use oms_contracts::{HttpBrokerRequest, RedirectPolicy, SecretHandleId};
 use oms_sdk::HttpCredentialBroker;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use super::pending::PendingEntry;
 use crate::{
@@ -17,8 +17,8 @@ use crate::{
         notifications::{McpNotificationHub, parse_progress_notification},
         protocol::McpClientConfig,
         response::extract_jsonrpc_result,
-        roots::answer_server_request,
-        sse_framing::{find_header_case_insensitive, validate_mcp_session_id},
+        roots::{answer_server_request, send_reply_in_background},
+        sse_framing::session_id_from_headers,
         streamable_http::HttpBrokerEpochs,
     },
     error::McpError,
@@ -34,6 +34,29 @@ pub(super) struct LegacySseStreamState {
     pub(super) ready_generation: u64,
     /// Same-origin POST endpoint URL for `connected_generation`.
     pub(super) post_endpoint_url: Option<String>,
+    /// `Mcp-Session-Id` of `active_generation`. Kept here so that a new generation and its session
+    /// id appear together.
+    pub(super) mcp_session_id: Option<String>,
+}
+
+impl LegacySseStreamState {
+    /// Where to send a request of `generation`, or `None` if that connection is gone.
+    pub(super) fn post_target(&self, generation: u64) -> Option<PostTarget> {
+        if self.connected_generation != Some(generation) {
+            return None;
+        }
+        Some(PostTarget {
+            endpoint_url: self.post_endpoint_url.clone()?,
+            session_id: self.mcp_session_id.clone(),
+        })
+    }
+}
+
+/// Endpoint and session of one connection. They are read together, so that a reconnect in between
+/// cannot send the new session id to the old endpoint.
+pub(super) struct PostTarget {
+    pub(super) endpoint_url: String,
+    pub(super) session_id: Option<String>,
 }
 
 pub(super) struct LegacySseShared {
@@ -46,7 +69,6 @@ pub(super) struct LegacySseShared {
     pub(super) epochs: HttpBrokerEpochs,
     pub(super) config: McpClientConfig,
     pub(super) stream_state: StdMutex<LegacySseStreamState>,
-    pub(super) mcp_session_id: Mutex<Option<String>>,
     pub(super) pending: StdMutex<HashMap<u64, PendingEntry>>,
     pub(super) notifications: Arc<McpNotificationHub>,
 }
@@ -97,9 +119,9 @@ impl LegacySseShared {
         })
     }
 
-    pub(super) async fn build_post_request(
+    pub(super) fn build_post_request(
         &self,
-        endpoint_url: &str,
+        target: PostTarget,
         payload: &Value,
     ) -> Result<HttpBrokerRequest, McpError> {
         let body = serde_json::to_vec(payload).map_err(|error| {
@@ -111,12 +133,12 @@ impl LegacySseShared {
             "accept".to_owned(),
             "application/json, text/event-stream".to_owned(),
         );
-        if let Some(sid) = self.mcp_session_id.lock().await.clone() {
+        if let Some(sid) = target.session_id {
             headers.insert("mcp-session-id".to_owned(), sid);
         }
         self.build_broker_request(
             "POST",
-            endpoint_url.to_owned(),
+            target.endpoint_url,
             headers,
             body,
             self.config.request_timeout,
@@ -138,30 +160,20 @@ impl LegacySseShared {
         )
     }
 
-    pub(super) async fn replace_session_id(
+    /// Store the session id of a response to a request of `sent_generation`.
+    pub(super) fn capture_session_id(
         &self,
         headers: &BTreeMap<String, String>,
+        sent_generation: u64,
     ) -> Result<(), McpError> {
-        let next_sid = match find_header_case_insensitive(headers, "mcp-session-id") {
-            Some(sid) if !sid.is_empty() => {
-                validate_mcp_session_id(sid)?;
-                Some(sid.to_owned())
-            }
-            _ => None,
+        let Some(sid) = session_id_from_headers(headers)? else {
+            return Ok(());
         };
-        *self.mcp_session_id.lock().await = next_sid;
-        Ok(())
-    }
 
-    pub(super) async fn capture_session_id(
-        &self,
-        headers: &BTreeMap<String, String>,
-    ) -> Result<(), McpError> {
-        if let Some(sid) = find_header_case_insensitive(headers, "mcp-session-id") {
-            if !sid.is_empty() {
-                validate_mcp_session_id(sid)?;
-                *self.mcp_session_id.lock().await = Some(sid.to_owned());
-            }
+        let mut state = self.lock_stream_state();
+        // A late response must not bring back the session that a reconnect has replaced.
+        if state.active_generation == sent_generation {
+            state.mcp_session_id = Some(sid);
         }
         Ok(())
     }
@@ -190,7 +202,20 @@ impl LegacySseShared {
         }
     }
 
-    pub(super) async fn dispatch_message(&self, generation: u64, message: Value) {
+    fn send_reply(&self, generation: u64, reply: &Value, replies: &mut JoinSet<()>) {
+        let target = self.lock_stream_state().post_target(generation);
+        let Some(Ok(request)) = target.map(|target| self.build_post_request(target, reply)) else {
+            return;
+        };
+        send_reply_in_background(replies, &self.broker, request);
+    }
+
+    pub(super) fn dispatch_message(
+        &self,
+        generation: u64,
+        message: &Value,
+        replies: &mut JoinSet<()>,
+    ) {
         if let Some(method_val) = message.get("method") {
             if let Some(server_id) = message.get("id") {
                 let reply = answer_server_request(
@@ -199,23 +224,7 @@ impl LegacySseShared {
                     Some(&self.config.authorized_roots),
                     self.principal.granted_caps.flags.fs_read,
                 );
-                let endpoint = {
-                    let state = self.lock_stream_state();
-                    if state.connected_generation == Some(generation) {
-                        state.post_endpoint_url.clone()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(endpoint) = endpoint {
-                    if let Ok(req) = self.build_post_request(&endpoint, &reply).await {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort reply to server-to-client request over legacy SSE"
-                        )]
-                        let _ = self.broker.execute_http(req).await;
-                    }
-                }
+                self.send_reply(generation, &reply, replies);
                 return;
             }
             if let Some(method_str) = method_val.as_str() {
@@ -258,7 +267,7 @@ impl LegacySseShared {
             }
         };
         if let Some(pending) = entry {
-            let outcome = extract_jsonrpc_result(&message);
+            let outcome = extract_jsonrpc_result(message);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "caller may have already timed out or dropped its receiver"

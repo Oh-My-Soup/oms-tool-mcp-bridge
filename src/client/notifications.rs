@@ -1,7 +1,10 @@
 //! MCP server notification handling (`notifications/tools/list_changed`, `notifications/progress`)
 //! with explicit queue and per-call forwarding bounds (`CS-36`, `CS-37`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use oms_sdk::{ProgressReporter, sanitize_terminal_text};
 use serde_json::{Value, json};
@@ -18,6 +21,10 @@ pub const HARD_MAX_PROGRESS_UPDATES_PER_CALL: usize = 1024;
 
 /// Hard maximum byte length for a single sanitized progress message (`CS-37`).
 pub const MAX_PROGRESS_MESSAGE_BYTES: usize = 512;
+
+/// How long one progress update may wait for the host. The answer to the call can arrive behind the
+/// update, so a host that stalls must not hold it back.
+const MAX_PROGRESS_WAIT: Duration = Duration::from_millis(250);
 
 /// JSON-RPC correlation token carried in `_meta.progressToken` and `notifications/progress`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -125,7 +132,7 @@ pub(super) fn to_tool_progress_fields(
     (formatted, None, None)
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
@@ -175,18 +182,22 @@ impl McpProgressBridge {
         &self.token
     }
 
-    /// Forward an already-parsed [`McpProgressNotification`] if the per-call budget allows.
+    /// Forward an already-parsed [`McpProgressNotification`] if the per-call budget allows. A host
+    /// that does not take it within [`MAX_PROGRESS_WAIT`] gets no more updates of this call.
     pub(super) async fn forward_notification(&mut self, parsed: &McpProgressNotification) {
         if self.forwarded >= self.max_updates {
             return;
         }
         self.forwarded = self.forwarded.saturating_add(1);
         let (message, processed, total) = to_tool_progress_fields(parsed);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort progress forwarding must not fail an otherwise healthy MCP call"
-        )]
-        let _ = self.reporter.emit(message, processed, total).await;
+        // Best effort: an error of the host must not fail an otherwise healthy call.
+        let delivery = self.reporter.emit(message, processed, total);
+        if tokio::time::timeout(MAX_PROGRESS_WAIT, delivery)
+            .await
+            .is_err()
+        {
+            self.forwarded = self.max_updates;
+        }
     }
 
     /// Forward `params` if `method == "notifications/progress"`, the token matches, and the
@@ -246,6 +257,11 @@ impl McpNotificationHub {
 
     pub(super) fn subscribe(&self) -> broadcast::Receiver<McpServerNotification> {
         self.sender.subscribe()
+    }
+
+    /// Announce that the tools may differ, because a reconnect reached a new server session.
+    pub(super) fn announce_new_session(&self) {
+        self.emit("notifications/tools/list_changed", Value::Null);
     }
 
     /// Record and broadcast an inbound server notification.

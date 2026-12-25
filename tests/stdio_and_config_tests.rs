@@ -26,7 +26,8 @@ use oms_sdk::{
 use oms_tool_mcp_bridge::{
     MAX_MCP_SERVERS, McpAuthorizedRoot, McpBridgedCatalog, McpClientConfig, McpConfigScope,
     McpDiscoveryOptions, McpError, McpReconnectPolicy, McpServerPrincipal, McpTransportClient,
-    StdioMcpClient, discover_mcp_configs, discover_mcp_configs_with_options, parse_mcp_config_str,
+    McpTransportConfig, StdioMcpClient, discover_mcp_configs, discover_mcp_configs_with_options,
+    parse_mcp_config_str,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -927,4 +928,150 @@ fn config_parser_rejects_zero_timeout_in_milliseconds() {
         }
         other => panic!("expected InvalidDescriptor, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn cancelling_a_start_ends_the_server() {
+    if no_sandbox() {
+        return;
+    }
+    let principal = make_stdio_principal("mute", SessionId::new(101), "domain-mute", true);
+    let start = StdioMcpClient::spawn_confined(
+        Arc::clone(&principal),
+        ConfinementPolicy::new(mock_mcp_server_bin(), "domain-mute"),
+        ["--no-answers"],
+        McpClientConfig::default(),
+    );
+    let started = tokio::time::timeout(Duration::from_millis(300), start).await;
+    assert!(started.is_err(), "the server never answers `initialize`");
+
+    let still_running = principal.revoke_parent().await.unwrap();
+    assert!(still_running.is_empty(), "{still_running:?}");
+}
+
+#[tokio::test]
+async fn an_automatic_reconnect_does_not_undo_kill_child() {
+    if no_sandbox() {
+        return;
+    }
+    let client = StdioMcpClient::spawn_confined(
+        make_stdio_principal("stopped", SessionId::new(102), "domain-stopped", true),
+        ConfinementPolicy::new(mock_mcp_server_bin(), "domain-stopped"),
+        ["--exit-after-requests=1"],
+        McpClientConfig::default().with_reconnect_policy(McpReconnectPolicy {
+            max_attempts: 1,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_millis(500),
+        }),
+    )
+    .await
+    .expect("spawn");
+    client.list_tools().await.expect("first request");
+    assert!(wait_until_pid_gone(client.pid()).await);
+
+    // The call finds the server gone and waits before the reconnect. It is stopped meanwhile.
+    let (call, killed) = tokio::join!(client.list_tools(), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.kill_child().await
+    });
+    killed.expect("kill");
+    assert!(
+        matches!(call, Err(McpError::TransportClosed(_))),
+        "{call:?}"
+    );
+    assert_eq!(client.reconnect_count(), 0);
+
+    client.reconnect().await.expect("an explicit reconnect");
+    client.list_tools().await.expect("the server is back");
+}
+
+#[tokio::test]
+async fn a_reconnect_makes_the_catalog_ask_for_the_tools_again() {
+    if no_sandbox() {
+        return;
+    }
+    let client = Arc::new(
+        StdioMcpClient::spawn_confined(
+            make_stdio_principal("renewed", SessionId::new(103), "domain-renewed", true),
+            ConfinementPolicy::new(mock_mcp_server_bin(), "domain-renewed"),
+            ["--extended-tools"],
+            McpClientConfig::default(),
+        )
+        .await
+        .expect("spawn"),
+    );
+    client
+        .call_tool("toggle_dynamic_tool", json!({}))
+        .await
+        .expect("add a tool");
+    let catalog = McpBridgedCatalog::connect(client.clone())
+        .await
+        .expect("catalog");
+    let name = "mcp__renewed__dynamic_echo";
+    assert!(catalog.get(name).await.unwrap().is_some());
+
+    // The new process does not have the tool that the old one added.
+    client.reconnect().await.expect("reconnect");
+    assert!(catalog.refresh_if_changed().await.unwrap());
+    assert!(catalog.get(name).await.unwrap().is_none());
+    client.kill_child().await.unwrap();
+}
+
+#[test]
+fn schema_errors_do_not_repeat_the_config() {
+    for config in [
+        json!({ "mcpServers": { "api": { "url": "https://a.test", "headers": "Bearer SECRET" } } }),
+        json!({ "mcpServers": "SECRET" }),
+        json!({ "mcpServers": {}, "disabledServers": "SECRET" }),
+    ] {
+        let error = parse_mcp_config_str(
+            &config.to_string(),
+            McpConfigScope::User,
+            Path::new("mcp.json"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("mcp.json"), "{error}");
+        assert!(!error.contains("SECRET"), "{error}");
+    }
+}
+
+#[test]
+fn a_secret_in_place_of_a_url_or_type_is_not_repeated() {
+    let parse = |server: Value| {
+        parse_mcp_config_str(
+            &json!({ "mcpServers": { "api": server } }).to_string(),
+            McpConfigScope::User,
+            Path::new("mcp.json"),
+        )
+    };
+    let config = parse(json!({ "type": "sse", "url": "${TOKEN}" })).unwrap();
+    let unresolved = &config.servers["api"];
+    for error in [
+        parse(json!({ "type": "secret-key", "url": "https://a.test" })).unwrap_err(),
+        unresolved
+            .resolve_env_refs(|_| Some("secret-key:tail".to_owned()))
+            .unwrap_err(),
+    ] {
+        assert!(!error.to_string().contains("secret-key"), "{error}");
+    }
+
+    for url in ["secret-key:tail", "secret-key://tail"] {
+        let transport = McpTransportConfig::LegacySse {
+            url: url.to_owned(),
+            headers: std::collections::BTreeMap::new(),
+        };
+        let shown = format!("{transport:?}");
+        assert!(!shown.contains("secret-key"), "{shown}");
+    }
+}
+
+#[test]
+fn the_maximum_reconnect_delay_also_limits_the_first_attempt() {
+    let policy = McpReconnectPolicy {
+        max_attempts: 2,
+        base_delay: Duration::from_secs(1),
+        max_delay: Duration::from_millis(10),
+    };
+    assert_eq!(policy.delay_for_attempt(1), Duration::from_millis(10));
 }

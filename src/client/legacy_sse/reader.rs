@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use oms_sdk::HttpBrokerStreamResponse;
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task::JoinSet};
 
 use super::LegacySseShared;
 use crate::{
@@ -21,6 +21,7 @@ pub(super) async fn run_legacy_sse_reader(
 ) {
     let mut endpoint_sender = Some(endpoint_tx);
     let mut decoder = BoundedSseDecoder::new(shared.config.max_line_bytes, None);
+    let mut replies = JoinSet::new();
 
     let result: Result<(), McpError> = async {
         while let Some(chunk) = resp
@@ -44,8 +45,8 @@ pub(super) async fn run_legacy_sse_reader(
                     frame.event.as_deref(),
                     &frame.data,
                     &mut endpoint_sender,
-                )
-                .await?;
+                    &mut replies,
+                )?;
             }
         }
         if let Some(frame) = decoder.finish()? {
@@ -55,8 +56,8 @@ pub(super) async fn run_legacy_sse_reader(
                 frame.event.as_deref(),
                 &frame.data,
                 &mut endpoint_sender,
-            )
-            .await?;
+                &mut replies,
+            )?;
         }
         Ok(())
     }
@@ -100,12 +101,13 @@ pub(super) async fn run_legacy_sse_reader(
     shared.fail_pending_matching(&close_reason, |entry_gen| entry_gen == generation);
 }
 
-async fn handle_legacy_sse_frame(
+fn handle_legacy_sse_frame(
     shared: &LegacySseShared,
     generation: u64,
     event_name: Option<&str>,
     data: &str,
     endpoint_sender: &mut Option<oneshot::Sender<Result<String, McpError>>>,
+    replies: &mut JoinSet<()>,
 ) -> Result<(), McpError> {
     if event_name == Some("endpoint") {
         if let Some(sender) = endpoint_sender.take() {
@@ -138,7 +140,7 @@ async fn handle_legacy_sse_frame(
 
     let messages = parse_sse_jsonrpc_messages(data)?;
     for msg in messages {
-        shared.dispatch_message(generation, msg).await;
+        shared.dispatch_message(generation, &msg, replies);
     }
     Ok(())
 }

@@ -139,8 +139,12 @@ fn redact_url_for_debug(raw: &str) -> String {
     let Ok(parsed) = Url::parse(raw) else {
         return "[REDACTED]".to_owned();
     };
-    let Some(host) = parsed.host_str() else {
-        return format!("{}:[REDACTED]", parsed.scheme());
+    // Any other scheme can be the start of a secret that was taken for a URL.
+    let Some(host) = parsed
+        .host_str()
+        .filter(|_| matches!(parsed.scheme(), "http" | "https"))
+    else {
+        return "[REDACTED]".to_owned();
     };
     let mut out = String::new();
     out.push_str(parsed.scheme());

@@ -11,10 +11,13 @@
 use std::{
     env,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
-use oms_sdk::sanitize_terminal_text;
+use oms_contracts::HttpBrokerRequest;
+use oms_sdk::{HttpCredentialBroker, sanitize_terminal_text};
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::error::McpError;
@@ -24,6 +27,10 @@ pub(super) const METHOD_NOT_FOUND: i64 = -32601;
 
 /// Hard upper bound on authorized workspace roots exposed via `roots/list` (`CS-37`).
 pub const MAX_AUTHORIZED_ROOTS: usize = 32;
+
+/// Maximum replies to server requests that may be on their way at once, further ones are dropped
+/// (`CS-37`).
+const MAX_PENDING_REPLIES: usize = 16;
 
 /// Maximum byte length of a root display name.
 const MAX_ROOT_NAME_BYTES: usize = 128;
@@ -163,6 +170,28 @@ pub(super) fn client_initialize_capabilities(
     } else {
         json!({})
     }
+}
+
+/// Send the reply to a server request in the background: whoever reads the stream must stay free
+/// for the answers behind the request.
+pub(super) fn send_reply_in_background(
+    replies: &mut JoinSet<()>,
+    broker: &Arc<dyn HttpCredentialBroker>,
+    request: HttpBrokerRequest,
+) {
+    while replies.try_join_next().is_some() {}
+    if replies.len() >= MAX_PENDING_REPLIES {
+        return;
+    }
+
+    let broker = Arc::clone(broker);
+    replies.spawn(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort reply to a server-to-client request"
+        )]
+        let _ = broker.execute_http(request).await;
+    });
 }
 
 /// Build the JSON-RPC 2.0 response to an inbound server-to-client request.

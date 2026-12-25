@@ -18,7 +18,7 @@ use crate::{error::McpError, scope::validate_mcp_segment};
 #[derive(Deserialize)]
 struct RawMcpConfigFile {
     #[serde(rename = "mcpServers", default)]
-    entries: BTreeMap<String, RawMcpServerEntry>,
+    entries: BTreeMap<String, serde_json::Value>,
     #[serde(rename = "disabledServers", default)]
     disabled: Vec<String>,
     #[serde(rename = "enabledServers", default)]
@@ -75,9 +75,10 @@ pub fn parse_mcp_config_str(
         )));
     }
 
-    let raw: RawMcpConfigFile = serde_json::from_value(root_value).map_err(|err| {
+    // The errors of serde repeat the rejected value, which can be a secret in the wrong place.
+    let raw: RawMcpConfigFile = serde_json::from_value(root_value).map_err(|_| {
         McpError::InvalidDescriptor(format!(
-            "invalid MCP config schema in `{}`: {err}",
+            "invalid MCP config schema in `{}`: `mcpServers` must be an object, `disabledServers` and `enabledServers` must be lists of names",
             source_path.display()
         ))
     })?;
@@ -123,11 +124,17 @@ pub fn parse_mcp_config_str(
 
 fn validate_raw_server(
     name: &str,
-    entry: RawMcpServerEntry,
+    entry: serde_json::Value,
     scope: McpConfigScope,
     source_path: &Path,
 ) -> Result<McpServerConfig, McpError> {
     validate_mcp_segment("server_id", name)?;
+    let entry: RawMcpServerEntry = serde_json::from_value(entry).map_err(|_| {
+        McpError::InvalidDescriptor(format!(
+            "MCP server `{name}` in `{}` has a field of the wrong type",
+            source_path.display()
+        ))
+    })?;
 
     // Fail closed if either `enabled: false` OR `disabled: true` is set.
     let enabled = entry.enabled.unwrap_or(true) && !entry.disabled.unwrap_or(false);
@@ -151,9 +158,10 @@ fn validate_raw_server(
             "stdio" => "stdio",
             "http" | "streamable-http" | "streamable_http" => "http",
             "sse" => "sse",
-            other => {
+            // The value is not repeated: a secret can stand in the wrong field.
+            _ => {
                 return Err(McpError::InvalidDescriptor(format!(
-                    "MCP server `{name}` has unsupported transport type `{other}`"
+                    "MCP server `{name}` has an unsupported transport type, use `stdio`, `http` or `sse`"
                 )));
             }
         },
@@ -331,8 +339,9 @@ pub(super) fn validate_http_url(server: &str, raw_url: &str) -> Result<(), McpEr
     })?;
     match parsed.scheme() {
         "http" | "https" => Ok(()),
-        other => Err(McpError::InvalidDescriptor(format!(
-            "MCP server `{server}` URL must use http or https scheme, got `{other}`"
+        // The scheme is not repeated: a secret like `key:tail` parses as a URL with the scheme `key`.
+        _ => Err(McpError::InvalidDescriptor(format!(
+            "MCP server `{server}` URL must use http or https scheme"
         ))),
     }
 }

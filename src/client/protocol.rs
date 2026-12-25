@@ -99,8 +99,7 @@ impl McpReconnectPolicy {
         let base_ms = u64::try_from(self.base_delay.min(HARD_MAX_RECONNECT_DELAY).as_millis())
             .unwrap_or(u64::MAX);
         let max_ms = u64::try_from(self.max_delay.min(HARD_MAX_RECONNECT_DELAY).as_millis())
-            .unwrap_or(u64::MAX)
-            .max(base_ms);
+            .unwrap_or(u64::MAX);
         let shift = attempt.saturating_sub(1).min(16);
         let factor = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
         let delay_ms = base_ms.saturating_mul(factor).min(max_ms);

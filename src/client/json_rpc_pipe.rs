@@ -191,7 +191,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> JsonRpcPipe<W, R> {
                 Some(answered) if answered < id => {}
                 _ => {
                     return Err(PipeRequestError::AfterSend(McpError::Protocol(format!(
-                        "mismatched JSON-RPC response id: expected {id}, got {message_id}"
+                        "mismatched JSON-RPC response id: expected {id}"
                     ))));
                 }
             }
@@ -275,6 +275,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> JsonRpcPipe<W, R> {
 mod tests {
     use std::time::Duration;
 
+    use async_trait::async_trait;
+    use oms_contracts::{LogicalCallId, ToolProgressUpdate};
+    use oms_sdk::{ProgressSink, SdkError};
     use tempfile::tempdir;
     use tokio::{
         io::{AsyncReadExt, DuplexStream, duplex},
@@ -351,6 +354,39 @@ mod tests {
         let mut received = String::new();
         requests.read_to_string(&mut received).await.unwrap();
         assert_eq!(received.len(), 16, "only the half message: {received}");
+    }
+
+    struct StalledSink;
+
+    #[async_trait]
+    impl ProgressSink for StalledSink {
+        async fn report(
+            &self,
+            _update: ToolProgressUpdate,
+            _chunk: Vec<u8>,
+        ) -> Result<(), SdkError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_stalls_on_progress_still_gets_the_answer() {
+        let (mut pipe, _requests, mut server) = connected(4096);
+        let progress = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": { "progressToken": 1, "progress": 1 }
+        });
+        let messages = format!("{progress}\n{progress}\n{}\n", answer(1, "done"));
+        server.write_all(messages.as_bytes()).await.unwrap();
+
+        let reporter = ProgressReporter::new(LogicalCallId::new(1), Arc::new(StalledSink));
+        let call = pipe.request_with_progress("tools/call", json!({}), Some(reporter), 8);
+        let result = timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the answer must not wait for the host")
+            .map_err(PipeRequestError::into_mcp_error);
+        assert_eq!(result.unwrap(), "done");
     }
 
     #[tokio::test]
