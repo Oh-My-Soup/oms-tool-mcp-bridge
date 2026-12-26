@@ -319,7 +319,7 @@ pub(super) fn resolve_same_origin_endpoint(
 }
 
 /// Case-insensitive HTTP header lookup.
-fn find_header_case_insensitive<'a>(
+pub(super) fn find_header_case_insensitive<'a>(
     headers: &'a BTreeMap<String, String>,
     target: &str,
 ) -> Option<&'a str> {

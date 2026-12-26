@@ -1,27 +1,27 @@
 //! Legacy MCP HTTP+SSE client (2024-11-05 spec: `GET` SSE stream -> `event: endpoint` ->
 //! `POST` JSON-RPC messages), routed strictly through [`oms_sdk::HttpCredentialBroker`] with
-//! [`RedirectPolicy::DenyAll`], same-origin endpoint verification, bounded SSE framing,
+//! [`oms_contracts::RedirectPolicy::DenyAll`], same-origin endpoint verification, bounded SSE framing,
 //! bounded auto-reconnect, `roots/list` scoping, and lifecycle notification routing.
 
 mod pending;
 mod reader;
+mod shared;
 
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
+        Arc, Mutex as StdMutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use async_trait::async_trait;
-use oms_contracts::{HttpBrokerRequest, RedirectPolicy, SecretHandleId};
+use oms_contracts::SecretHandleId;
 use oms_sdk::{HttpCredentialBroker, ProgressReporter};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex, broadcast, mpsc, oneshot},
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
 };
 
 use self::{
@@ -31,19 +31,28 @@ use self::{
         compute_deadline, timeout_opt,
     },
     reader::run_legacy_sse_reader,
+    shared::{LegacySseShared, LegacySseStreamState},
 };
 use super::{
+    methods::{
+        get_prompt_rpc, http_status_error, list_all_prompts, list_all_resource_templates,
+        list_all_resources, read_resource_rpc, subscribe_resource_rpc,
+    },
     notifications::{
         HARD_MAX_PROGRESS_UPDATES_PER_CALL, McpNotificationHub, McpProgressBridge,
         McpProgressToken, McpServerNotification, attach_progress_token,
-        parse_progress_notification,
     },
+    prompts::{McpPromptInfo, McpPromptResult},
     protocol::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
     },
+    resources::{
+        McpResourceInfo, McpResourceReadResult, McpResourceTemplateInfo, McpServerCapabilities,
+        parse_server_capabilities,
+    },
     response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
-    roots::{answer_server_request, client_initialize_capabilities, send_reply_in_background},
+    roots::client_initialize_capabilities,
     sse_framing::session_id_from_headers,
     streamable_http::HttpBrokerEpochs,
 };
@@ -51,40 +60,6 @@ use crate::{error::McpError, scope::McpServerPrincipal};
 
 /// Maximum concurrent in-flight JSON-RPC requests tracked per legacy SSE client (`CS-37`).
 const MAX_PENDING_REQUESTS: usize = 256;
-
-struct LegacySseStreamState {
-    /// Monotonically increasing generation assigned to each opened SSE reader task.
-    active_generation: u64,
-    /// Generation whose reader received `event: endpoint` and has not yet exited.
-    connected_generation: Option<u64>,
-    /// Highest generation that completed `initialize` -> `notifications/initialized`.
-    ready_generation: u64,
-    /// Same-origin POST endpoint URL for `connected_generation`.
-    post_endpoint_url: Option<String>,
-    /// `Mcp-Session-Id` of `active_generation`. Kept here so that a new generation and its session
-    /// id appear together.
-    mcp_session_id: Option<String>,
-}
-
-impl LegacySseStreamState {
-    /// Where to send a request of `generation`, or `None` if that connection is gone.
-    fn post_target(&self, generation: u64) -> Option<PostTarget> {
-        if self.connected_generation != Some(generation) {
-            return None;
-        }
-        Some(PostTarget {
-            endpoint_url: self.post_endpoint_url.clone()?,
-            session_id: self.mcp_session_id.clone(),
-        })
-    }
-}
-
-/// Endpoint and session of one connection. They are read together, so that a reconnect in between
-/// cannot send the new session id to the old endpoint.
-struct PostTarget {
-    endpoint_url: String,
-    session_id: Option<String>,
-}
 
 struct RpcFailure {
     error: McpError,
@@ -110,223 +85,12 @@ impl RpcFailure {
     }
 }
 
-struct LegacySseShared {
-    principal: Arc<McpServerPrincipal>,
-    sse_url: String,
-    broker: Arc<dyn HttpCredentialBroker>,
-    secret_handle: Option<SecretHandleId>,
-    credential_header: Option<String>,
-    credential_prefix: Option<String>,
-    epochs: HttpBrokerEpochs,
-    config: McpClientConfig,
-    stream_state: StdMutex<LegacySseStreamState>,
-    pending: StdMutex<HashMap<u64, PendingEntry>>,
-    notifications: Arc<McpNotificationHub>,
-}
-
-impl LegacySseShared {
-    fn lock_stream_state(&self) -> StdMutexGuard<'_, LegacySseStreamState> {
-        self.stream_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn lock_pending(&self) -> StdMutexGuard<'_, HashMap<u64, PendingEntry>> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn build_broker_request(
-        &self,
-        method: &str,
-        url: String,
-        headers: BTreeMap<String, String>,
-        body: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<HttpBrokerRequest, McpError> {
-        self.principal.check_active()?;
-        // Never send `0`, which the HTTP broker interprets as its default 30-second timeout.
-        let timeout_ms = u64::try_from(timeout.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        Ok(HttpBrokerRequest {
-            method: method.to_owned(),
-            url,
-            headers,
-            body,
-            secret_handle: self.secret_handle.clone(),
-            credential_header: self.credential_header.clone(),
-            credential_prefix: self.credential_prefix.clone(),
-            credential_scope: None,
-            redirect_policy: RedirectPolicy::DenyAll,
-            timeout_ms,
-            lease_epoch: self.epochs.lease_epoch,
-            policy_epoch: self.epochs.policy_epoch,
-            capability_epoch: self.epochs.capability_epoch,
-        })
-    }
-
-    fn build_post_request(
-        &self,
-        target: PostTarget,
-        payload: &Value,
-    ) -> Result<HttpBrokerRequest, McpError> {
-        let body = serde_json::to_vec(payload).map_err(|error| {
-            McpError::Protocol(format!("failed serializing legacy SSE POST body: {error}"))
-        })?;
-        let mut headers = BTreeMap::new();
-        headers.insert("content-type".to_owned(), "application/json".to_owned());
-        headers.insert(
-            "accept".to_owned(),
-            "application/json, text/event-stream".to_owned(),
-        );
-        if let Some(sid) = target.session_id {
-            headers.insert("mcp-session-id".to_owned(), sid);
-        }
-        self.build_broker_request(
-            "POST",
-            target.endpoint_url,
-            headers,
-            body,
-            self.config.request_timeout,
-        )
-    }
-
-    /// Build the long-lived SSE GET request using `sse_stream_idle_timeout` instead of the shorter
-    /// per-call `request_timeout`. If the broker later ends the stream at its response-byte cap,
-    /// the reader tears down the generation and subsequent calls reconnect automatically.
-    fn build_get_sse_request(&self) -> Result<HttpBrokerRequest, McpError> {
-        let mut headers = BTreeMap::new();
-        headers.insert("accept".to_owned(), "text/event-stream".to_owned());
-        self.build_broker_request(
-            "GET",
-            self.sse_url.clone(),
-            headers,
-            Vec::new(),
-            self.config.sse_stream_idle_timeout,
-        )
-    }
-
-    /// Store the session id of a response to a request of `sent_generation`.
-    fn capture_session_id(
-        &self,
-        headers: &BTreeMap<String, String>,
-        sent_generation: u64,
-    ) -> Result<(), McpError> {
-        let Some(sid) = session_id_from_headers(headers)? else {
-            return Ok(());
-        };
-
-        let mut state = self.lock_stream_state();
-        // A late response must not bring back the session that a reconnect has replaced.
-        if state.active_generation == sent_generation {
-            state.mcp_session_id = Some(sid);
-        }
-        Ok(())
-    }
-
-    fn fail_pending_matching(&self, reason: &str, matches: impl Fn(u64) -> bool) {
-        let removed: Vec<PendingEntry> = {
-            let mut map = self.lock_pending();
-            let stale_ids: Vec<u64> = map
-                .iter()
-                .filter(|(_, entry)| matches(entry.generation))
-                .map(|(&id, _)| id)
-                .collect();
-            stale_ids
-                .into_iter()
-                .filter_map(|id| map.remove(&id))
-                .collect()
-        };
-        for entry in removed {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "caller may have already timed out or dropped its receiver"
-            )]
-            let _ = entry
-                .sender
-                .send(Err(McpError::TransportClosed(reason.to_owned())));
-        }
-    }
-
-    fn send_reply(&self, generation: u64, reply: &Value, replies: &mut JoinSet<()>) {
-        let target = self.lock_stream_state().post_target(generation);
-        let Some(Ok(request)) = target.map(|target| self.build_post_request(target, reply)) else {
-            return;
-        };
-        send_reply_in_background(replies, &self.broker, request);
-    }
-
-    fn dispatch_message(&self, generation: u64, message: &Value, replies: &mut JoinSet<()>) {
-        if let Some(method_val) = message.get("method") {
-            if let Some(server_id) = message.get("id") {
-                let reply = answer_server_request(
-                    server_id,
-                    method_val,
-                    Some(&self.config.authorized_roots),
-                    self.principal.granted_caps.flags.fs_read,
-                );
-                self.send_reply(generation, &reply, replies);
-                return;
-            }
-            if let Some(method_str) = method_val.as_str() {
-                let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
-                if method_str == "notifications/progress" {
-                    if let Some(parsed) = parse_progress_notification(&params) {
-                        let map = self.lock_pending();
-                        for entry in map.values() {
-                            if entry.generation != generation {
-                                continue;
-                            }
-                            if let Some(progress) = &entry.progress {
-                                if progress.token == parsed.token {
-                                    // Non-blocking enqueue so a slow host progress sink can never
-                                    // stall the SSE reader or block sibling RPC calls (`CS-37`).
-                                    #[expect(
-                                        clippy::let_underscore_must_use,
-                                        reason = "bounded progress channel full or call finished; drop update per CS-37"
-                                    )]
-                                    let _ = progress.tx.try_send(parsed);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                self.notifications.emit(method_str, params);
-            }
-            return;
-        }
-
-        let Some(id) = message.get("id").and_then(Value::as_u64) else {
-            return;
-        };
-        let entry = {
-            let mut map = self.lock_pending();
-            if map
-                .get(&id)
-                .is_some_and(|pending| pending.generation == generation)
-            {
-                map.remove(&id)
-            } else {
-                None
-            }
-        };
-        if let Some(pending) = entry {
-            let outcome = extract_jsonrpc_result(message);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "caller may have already timed out or dropped its receiver"
-            )]
-            let _ = pending.sender.send(outcome);
-        }
-    }
-}
-
 /// Legacy MCP HTTP+SSE JSON-RPC 2.0 client (`event: endpoint` -> `POST`), routed strictly through
-/// [`oms_sdk::HttpCredentialBroker`] with [`RedirectPolicy::DenyAll`].
+/// [`oms_sdk::HttpCredentialBroker`] with [`oms_contracts::RedirectPolicy::DenyAll`].
 pub struct LegacySseMcpClient {
     shared: Arc<LegacySseShared>,
     server_info: McpServerInfo,
+    server_capabilities: McpServerCapabilities,
     next_id: AtomicU64,
     reader_task: StdMutex<Option<(u64, JoinHandle<()>)>>,
     reconnect_lock: Mutex<()>,
@@ -362,7 +126,7 @@ impl LegacySseMcpClient {
             principal,
             sse_url: sse_url.into(),
             broker,
-            secret_handle,
+            secret_handle: StdMutex::new(secret_handle),
             credential_header,
             credential_prefix,
             epochs,
@@ -385,6 +149,7 @@ impl LegacySseMcpClient {
                 version: String::new(),
                 protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             },
+            server_capabilities: McpServerCapabilities::default(),
             next_id: AtomicU64::new(1),
             reader_task: StdMutex::new(None),
             reconnect_lock: Mutex::new(()),
@@ -392,10 +157,20 @@ impl LegacySseMcpClient {
         };
 
         let generation = client.open_sse_stream_once().await?;
-        let info = client.perform_initialize(generation).await?;
+        let (info, caps) = client.perform_initialize(generation).await?;
         client.mark_generation_ready(generation)?;
         client.server_info = info;
+        client.server_capabilities = caps;
         Ok(client)
+    }
+
+    /// Update the opaque [`SecretHandleId`] attached to subsequent brokered requests.
+    pub fn set_secret_handle(&self, handle: Option<SecretHandleId>) {
+        *self
+            .shared
+            .secret_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = handle;
     }
 
     /// Resolved same-origin POST endpoint URL received from the server's `endpoint` SSE event.
@@ -474,10 +249,11 @@ impl LegacySseMcpClient {
             })?
             .map_err(McpError::HttpRequest)?;
         if !(200..300).contains(&resp.status) {
-            return Err(McpError::HttpBroker(format!(
-                "MCP legacy SSE GET returned status {}",
-                resp.status
-            )));
+            return Err(http_status_error(
+                resp.status,
+                &resp.headers,
+                format!("MCP legacy SSE GET returned status {}", resp.status),
+            ));
         }
         let session_id = session_id_from_headers(&resp.headers)?;
 
@@ -544,7 +320,10 @@ impl LegacySseMcpClient {
         Ok(generation)
     }
 
-    async fn perform_initialize(&self, generation: u64) -> Result<McpServerInfo, McpError> {
+    async fn perform_initialize(
+        &self,
+        generation: u64,
+    ) -> Result<(McpServerInfo, McpServerCapabilities), McpError> {
         let capabilities = client_initialize_capabilities(
             &self.shared.config.authorized_roots,
             self.shared.principal.granted_caps.flags.fs_read,
@@ -562,9 +341,10 @@ impl LegacySseMcpClient {
             .await
             .map_err(|failure| failure.error)?;
         let info = parse_server_info(&init_result);
+        let server_caps = parse_server_capabilities(&init_result);
         self.send_notification_for_generation(generation, "notifications/initialized", json!({}))
             .await?;
-        Ok(info)
+        Ok((info, server_caps))
     }
 
     async fn reconnect_once(&self) -> Result<(), McpError> {
@@ -655,10 +435,14 @@ impl LegacySseMcpClient {
             .await
             .map_err(McpError::HttpRequest)?;
         if !(200..300).contains(&resp.status) {
-            return Err(McpError::HttpBroker(format!(
-                "MCP legacy SSE notification POST returned status {}",
-                resp.status
-            )));
+            return Err(http_status_error(
+                resp.status,
+                &resp.headers,
+                format!(
+                    "MCP legacy SSE notification POST returned status {}",
+                    resp.status
+                ),
+            ));
         }
         self.shared.capture_session_id(&resp.headers, generation)
     }
@@ -760,10 +544,11 @@ impl LegacySseMcpClient {
                 .map_err(|err| RpcFailure::sent(McpError::HttpRequest(err), generation))?;
             if !(200..300).contains(&post_resp.status) {
                 return Err(RpcFailure::sent(
-                    McpError::HttpBroker(format!(
-                        "MCP legacy SSE POST returned status {}",
-                        post_resp.status
-                    )),
+                    http_status_error(
+                        post_resp.status,
+                        &post_resp.headers,
+                        format!("MCP legacy SSE POST returned status {}", post_resp.status),
+                    ),
                     generation,
                 ));
             }
@@ -897,6 +682,10 @@ impl McpTransportClient for LegacySseMcpClient {
         &self.server_info
     }
 
+    fn server_capabilities(&self) -> McpServerCapabilities {
+        self.server_capabilities.clone()
+    }
+
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
         list_all_tools(|params| self.send_rpc("tools/list", params, None, true)).await
     }
@@ -928,8 +717,66 @@ impl McpTransportClient for LegacySseMcpClient {
         ))
     }
 
+    async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        list_all_resources(|params| self.send_rpc("resources/list", params, None, true)).await
+    }
+
+    async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplateInfo>, McpError> {
+        list_all_resource_templates(|params| {
+            self.send_rpc("resources/templates/list", params, None, true)
+        })
+        .await
+    }
+
+    async fn read_resource(&self, uri: &str) -> Result<McpResourceReadResult, McpError> {
+        read_resource_rpc(uri, self.shared.config.max_resource_bytes, |params| {
+            self.send_rpc("resources/read", params, None, true)
+        })
+        .await
+    }
+
+    async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        subscribe_resource_rpc(uri, |params| {
+            self.send_rpc("resources/subscribe", params, None, true)
+        })
+        .await
+    }
+
+    async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        subscribe_resource_rpc(uri, |params| {
+            self.send_rpc("resources/unsubscribe", params, None, true)
+        })
+        .await
+    }
+
+    async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        list_all_prompts(|params| self.send_rpc("prompts/list", params, None, true)).await
+    }
+
+    async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        get_prompt_rpc(
+            name,
+            arguments,
+            self.shared.config.max_media_bytes,
+            |params| self.send_rpc("prompts/get", params, None, true),
+        )
+        .await
+    }
+
     fn tools_list_revision(&self) -> u64 {
         self.shared.notifications.tools_list_revision()
+    }
+
+    fn resources_list_revision(&self) -> u64 {
+        self.shared.notifications.resources_list_revision()
+    }
+
+    fn prompts_list_revision(&self) -> u64 {
+        self.shared.notifications.prompts_list_revision()
     }
 
     fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {

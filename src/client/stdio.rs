@@ -2,6 +2,7 @@
 //! auto-reconnect, `roots/list` scoping, and lifecycle notification routing.
 
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     sync::{
         Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
@@ -22,10 +23,19 @@ use tokio::{
 
 use super::{
     json_rpc_pipe::{JsonRpcPipe, PipeRequestError},
+    methods::{
+        get_prompt_rpc, list_all_prompts, list_all_resource_templates, list_all_resources,
+        read_resource_rpc, subscribe_resource_rpc,
+    },
     notifications::{McpNotificationHub, McpServerNotification},
+    prompts::{McpPromptInfo, McpPromptResult},
     protocol::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
+    },
+    resources::{
+        McpResourceInfo, McpResourceReadResult, McpResourceTemplateInfo, McpServerCapabilities,
+        parse_server_capabilities,
     },
     response::{list_all_tools, parse_call_result, parse_server_info},
     roots::client_initialize_capabilities,
@@ -128,6 +138,7 @@ pub struct StdioMcpClient {
     args: Vec<OsString>,
     config: McpClientConfig,
     server_info: McpServerInfo,
+    server_capabilities: McpServerCapabilities,
     /// Current confined child handle slot (protected by `StdMutex` so `Drop` can detach cleanly).
     child: StdMutex<ChildSlot>,
     pid: AtomicU32,
@@ -166,7 +177,8 @@ impl StdioMcpClient {
         )
         .await?;
 
-        let server_info = initialize_pipe(&principal, &config, &mut pipe).await?;
+        let (server_info, server_capabilities) =
+            initialize_pipe(&principal, &config, &mut pipe).await?;
 
         Ok(Self {
             principal,
@@ -174,6 +186,7 @@ impl StdioMcpClient {
             args: args_owned,
             config,
             server_info,
+            server_capabilities,
             child: StdMutex::new(child.into_started()),
             pid: AtomicU32::new(pid),
             pipe: Mutex::new(pipe),
@@ -442,7 +455,7 @@ async fn initialize_pipe(
     principal: &McpServerPrincipal,
     config: &McpClientConfig,
     pipe: &mut StdioPipe,
-) -> Result<McpServerInfo, McpError> {
+) -> Result<(McpServerInfo, McpServerCapabilities), McpError> {
     let capabilities = client_initialize_capabilities(
         &config.authorized_roots,
         principal.granted_caps.flags.fs_read,
@@ -459,6 +472,7 @@ async fn initialize_pipe(
         .await
         .map_err(PipeRequestError::into_mcp_error)?;
     let info = parse_server_info(&result);
+    let server_caps = parse_server_capabilities(&result);
 
     let timeout = config.request_timeout;
     principal.check_active()?;
@@ -473,7 +487,7 @@ async fn initialize_pipe(
             timeout_ms: timeout.as_millis() as u64,
         })
     })?;
-    Ok(info)
+    Ok((info, server_caps))
 }
 
 #[expect(
@@ -534,6 +548,10 @@ impl McpTransportClient for StdioMcpClient {
         &self.server_info
     }
 
+    fn server_capabilities(&self) -> McpServerCapabilities {
+        self.server_capabilities.clone()
+    }
+
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
         list_all_tools(|params| self.rpc_request("tools/list", params, None, true)).await
     }
@@ -562,8 +580,63 @@ impl McpTransportClient for StdioMcpClient {
         Ok(parse_call_result(result, self.config.max_media_bytes))
     }
 
+    async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        list_all_resources(|params| self.rpc_request("resources/list", params, None, true)).await
+    }
+
+    async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplateInfo>, McpError> {
+        list_all_resource_templates(|params| {
+            self.rpc_request("resources/templates/list", params, None, true)
+        })
+        .await
+    }
+
+    async fn read_resource(&self, uri: &str) -> Result<McpResourceReadResult, McpError> {
+        read_resource_rpc(uri, self.config.max_resource_bytes, |params| {
+            self.rpc_request("resources/read", params, None, true)
+        })
+        .await
+    }
+
+    async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        subscribe_resource_rpc(uri, |params| {
+            self.rpc_request("resources/subscribe", params, None, true)
+        })
+        .await
+    }
+
+    async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        subscribe_resource_rpc(uri, |params| {
+            self.rpc_request("resources/unsubscribe", params, None, true)
+        })
+        .await
+    }
+
+    async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        list_all_prompts(|params| self.rpc_request("prompts/list", params, None, true)).await
+    }
+
+    async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        get_prompt_rpc(name, arguments, self.config.max_media_bytes, |params| {
+            self.rpc_request("prompts/get", params, None, true)
+        })
+        .await
+    }
+
     fn tools_list_revision(&self) -> u64 {
         self.notifications.tools_list_revision()
+    }
+
+    fn resources_list_revision(&self) -> u64 {
+        self.notifications.resources_list_revision()
+    }
+
+    fn prompts_list_revision(&self) -> u64 {
+        self.notifications.prompts_list_revision()
     }
 
     fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {

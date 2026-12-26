@@ -80,6 +80,43 @@ pub enum McpError {
     /// I/O error communicating with the confined child process.
     #[error("MCP I/O error: {0}")]
     Io(String),
+
+    /// Remote MCP server rejected a request with an HTTP 401/403 authentication challenge
+    /// (carrying any `WWW-Authenticate` header values for discovery or step-up reauth).
+    #[error("MCP authentication challenge (HTTP {status}): {detail}")]
+    AuthChallenge {
+        status: u16,
+        www_authenticate: Vec<String>,
+        detail: String,
+    },
+
+    /// OAuth 2.0 / OIDC discovery, SSRF guard, PKCE login, DCR, token refresh, or step-up
+    /// reauthorization failure (never includes raw secrets).
+    #[error("MCP OAuth error: {0}")]
+    OAuth(String),
+
+    /// Requested MCP resource or server was not found in the active session scope.
+    #[error("MCP resource not found: {0}")]
+    ResourceNotFound(String),
+
+    /// Requested MCP prompt was not found on the target server.
+    #[error("MCP prompt not found: {0}")]
+    PromptNotFound(String),
+
+    /// Decoded MCP resource or response payload exceeded the configured byte bound (`CS-37`).
+    #[error("MCP payload ({actual_bytes} bytes) exceeded maximum of {max_bytes} bytes")]
+    PayloadTooLarge {
+        max_bytes: usize,
+        actual_bytes: usize,
+    },
+
+    /// MCP response or paginated list exceeded the configured item or message count bound (`CS-37`).
+    #[error("MCP {kind} count ({actual_items} items) exceeded maximum of {max_items} items")]
+    TooManyItems {
+        kind: String,
+        max_items: usize,
+        actual_items: usize,
+    },
 }
 
 impl From<McpError> for SdkError {
@@ -90,8 +127,14 @@ impl From<McpError> for SdkError {
             | McpError::Revoked { .. }
             | McpError::SessionMismatch { .. }
             | McpError::InvalidPolicy { .. }
-            | McpError::Confinement(_) => Self::CapabilityDenied(err.to_string()),
+            | McpError::Confinement(_)
+            | McpError::AuthChallenge { .. }
+            | McpError::OAuth(_) => Self::CapabilityDenied(err.to_string()),
             McpError::InvalidDescriptor(msg) => Self::InvalidArgument(msg),
+            McpError::ResourceNotFound(msg) | McpError::PromptNotFound(msg) => Self::NotFound(msg),
+            McpError::PayloadTooLarge { .. } | McpError::TooManyItems { .. } => {
+                Self::InvalidArgument(err.to_string())
+            }
             McpError::HttpRequest(error) => error,
             McpError::Timeout { .. } => Self::TimedOut(err.to_string()),
             // The server got the request, but its answer is missing or unusable.

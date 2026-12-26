@@ -24,13 +24,22 @@ use tokio::{
 };
 
 use super::{
+    methods::{
+        get_prompt_rpc, http_status_error, list_all_prompts, list_all_resource_templates,
+        list_all_resources, read_resource_rpc, subscribe_resource_rpc,
+    },
     notifications::{
         McpNotificationHub, McpProgressBridge, McpProgressToken, McpServerNotification,
         attach_progress_token,
     },
+    prompts::{McpPromptInfo, McpPromptResult},
     protocol::{
         MCP_PROTOCOL_VERSION, McpCallResult, McpClientConfig, McpServerInfo, McpToolInfo,
         McpTransportClient,
+    },
+    resources::{
+        McpResourceInfo, McpResourceReadResult, McpResourceTemplateInfo, McpServerCapabilities,
+        parse_server_capabilities,
     },
     response::{extract_jsonrpc_result, list_all_tools, parse_call_result, parse_server_info},
     roots::{answer_server_request, client_initialize_capabilities, send_reply_in_background},
@@ -90,12 +99,13 @@ pub struct StreamableHttpMcpClient {
     principal: Arc<McpServerPrincipal>,
     endpoint_url: String,
     broker: Arc<dyn HttpCredentialBroker>,
-    secret_handle: Option<SecretHandleId>,
+    secret_handle: Mutex<Option<SecretHandleId>>,
     credential_header: Option<String>,
     credential_prefix: Option<String>,
     epochs: HttpBrokerEpochs,
     config: McpClientConfig,
     server_info: McpServerInfo,
+    server_capabilities: McpServerCapabilities,
     session_state: Mutex<HttpSessionState>,
     next_id: AtomicU64,
     notifications: Arc<McpNotificationHub>,
@@ -165,7 +175,7 @@ impl StreamableHttpMcpClient {
             principal,
             endpoint_url: endpoint_url.into(),
             broker,
-            secret_handle,
+            secret_handle: Mutex::new(secret_handle),
             credential_header,
             credential_prefix,
             epochs,
@@ -175,6 +185,7 @@ impl StreamableHttpMcpClient {
                 version: String::new(),
                 protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             },
+            server_capabilities: McpServerCapabilities::default(),
             session_state: Mutex::new(HttpSessionState {
                 session_id: None,
                 protocol_version: None,
@@ -187,9 +198,16 @@ impl StreamableHttpMcpClient {
             replies: StdMutex::new(JoinSet::new()),
         };
 
-        let info = client.perform_initialize().await?;
+        let (info, caps) = client.perform_initialize().await?;
         client.server_info = info;
+        client.server_capabilities = caps;
         Ok(client)
+    }
+
+    /// Update the opaque [`SecretHandleId`] attached to subsequent brokered requests (e.g. after
+    /// OAuth token rotation or step-up reauthorization).
+    pub async fn set_secret_handle(&self, handle: Option<SecretHandleId>) {
+        *self.secret_handle.lock().await = handle;
     }
 
     /// Current tracked `Mcp-Session-Id` header value, if assigned by the server.
@@ -202,7 +220,7 @@ impl StreamableHttpMcpClient {
         self.reconnect_count.load(Ordering::SeqCst)
     }
 
-    async fn perform_initialize(&self) -> Result<McpServerInfo, McpError> {
+    async fn perform_initialize(&self) -> Result<(McpServerInfo, McpServerCapabilities), McpError> {
         let capabilities = client_initialize_capabilities(
             &self.config.authorized_roots,
             self.principal.granted_caps.flags.fs_read,
@@ -228,6 +246,7 @@ impl StreamableHttpMcpClient {
             .await?
             .into_result()?;
         let info = parse_server_info(&init_result);
+        let server_caps = parse_server_capabilities(&init_result);
         validate_protocol_version_header(&info.protocol_version)?;
         self.post_notification(
             "notifications/initialized",
@@ -241,7 +260,7 @@ impl StreamableHttpMcpClient {
         state.protocol_version = Some(info.protocol_version.clone());
         state.generation = state.generation.saturating_add(1);
         drop(state);
-        Ok(info)
+        Ok((info, server_caps))
     }
 
     #[expect(
@@ -286,12 +305,13 @@ impl StreamableHttpMcpClient {
             headers.insert("mcp-protocol-version".to_owned(), version);
         }
 
+        let secret_handle = self.secret_handle.lock().await.clone();
         let req = HttpBrokerRequest {
             method: "POST".to_owned(),
             url: self.endpoint_url.clone(),
             headers,
             body,
-            secret_handle: self.secret_handle.clone(),
+            secret_handle,
             credential_header: self.credential_header.clone(),
             credential_prefix: self.credential_prefix.clone(),
             credential_scope: None,
@@ -350,10 +370,11 @@ impl StreamableHttpMcpClient {
             .await
             .map_err(McpError::HttpRequest)?;
         if !(200..300).contains(&resp.status) {
-            return Err(McpError::HttpBroker(format!(
-                "MCP HTTP endpoint returned status {}",
-                resp.status
-            )));
+            return Err(http_status_error(
+                resp.status,
+                &resp.headers,
+                format!("MCP HTTP endpoint returned status {}", resp.status),
+            ));
         }
         let session_target = init_override.map(|(slot, _)| slot);
         self.capture_session_id(&resp.headers, sent_generation, session_target)
@@ -449,10 +470,11 @@ impl StreamableHttpMcpClient {
             });
         }
         if !(200..300).contains(&resp.status) {
-            return Err(McpError::HttpBroker(format!(
-                "MCP HTTP endpoint returned status {}",
-                resp.status
-            )));
+            return Err(http_status_error(
+                resp.status,
+                &resp.headers,
+                format!("MCP HTTP endpoint returned status {}", resp.status),
+            ));
         }
 
         let session_target = init_override.map(|(slot, _)| slot);
@@ -786,6 +808,10 @@ impl McpTransportClient for StreamableHttpMcpClient {
         &self.server_info
     }
 
+    fn server_capabilities(&self) -> McpServerCapabilities {
+        self.server_capabilities.clone()
+    }
+
     async fn list_tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
         list_all_tools(|params| self.post_rpc("tools/list", params, None, true)).await
     }
@@ -814,8 +840,63 @@ impl McpTransportClient for StreamableHttpMcpClient {
         Ok(parse_call_result(result, self.config.max_media_bytes))
     }
 
+    async fn list_resources(&self) -> Result<Vec<McpResourceInfo>, McpError> {
+        list_all_resources(|params| self.post_rpc("resources/list", params, None, true)).await
+    }
+
+    async fn list_resource_templates(&self) -> Result<Vec<McpResourceTemplateInfo>, McpError> {
+        list_all_resource_templates(|params| {
+            self.post_rpc("resources/templates/list", params, None, true)
+        })
+        .await
+    }
+
+    async fn read_resource(&self, uri: &str) -> Result<McpResourceReadResult, McpError> {
+        read_resource_rpc(uri, self.config.max_resource_bytes, |params| {
+            self.post_rpc("resources/read", params, None, true)
+        })
+        .await
+    }
+
+    async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        subscribe_resource_rpc(uri, |params| {
+            self.post_rpc("resources/subscribe", params, None, true)
+        })
+        .await
+    }
+
+    async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
+        subscribe_resource_rpc(uri, |params| {
+            self.post_rpc("resources/unsubscribe", params, None, true)
+        })
+        .await
+    }
+
+    async fn list_prompts(&self) -> Result<Vec<McpPromptInfo>, McpError> {
+        list_all_prompts(|params| self.post_rpc("prompts/list", params, None, true)).await
+    }
+
+    async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        get_prompt_rpc(name, arguments, self.config.max_media_bytes, |params| {
+            self.post_rpc("prompts/get", params, None, true)
+        })
+        .await
+    }
+
     fn tools_list_revision(&self) -> u64 {
         self.notifications.tools_list_revision()
+    }
+
+    fn resources_list_revision(&self) -> u64 {
+        self.notifications.resources_list_revision()
+    }
+
+    fn prompts_list_revision(&self) -> u64 {
+        self.notifications.prompts_list_revision()
     }
 
     fn subscribe_notifications(&self) -> Option<broadcast::Receiver<McpServerNotification>> {
